@@ -1,0 +1,84 @@
+#!/bin/bash
+# waydroid-setup          make Android in Waydroid work on a phone with a Mali GPU and a mainline kernel (panthor)
+# waydroid-setup --undo   take everything out again. The apps and files in Android stay
+#
+# It changes only Waydroid's own settings and its overlay, never the Android image:
+#   1. downloads Android if Waydroid has none yet (asks first)
+#   2. takes the old video service out of the list of services, if the image names it but does not have it.
+#      Android waits for it for ever otherwise, and with it the storage, the Files app and all media
+#   3. puts a newer Mesa in, if the image has one that does not know the GPU (downloads it, 9 MB, if it is not next to
+#      this script)
+#   4. the settings for these
+# Run it again after "waydroid upgrade".
+set -euo pipefail
+[ $EUID = 0 ] || exec sudo "$0" "$@"
+HERE=$(dirname "$(readlink -f "$0")"); W=/var/lib/waydroid; O=$W/overlay/vendor; LIB=/usr/local/lib/waydroid-mesa; CFG=$W/waydroid.cfg; MNT=
+MESA=mesa-26.3.2-android13-arm64.tgz
+URL=https://github.com/ETCHDEV/waydroid-mali/releases/download/v1/$MESA
+SHA256=0963636083047967ec3c75ab20402c925770bae2f166f3cfefb95a679454d67d
+say() { echo "  $*"; }; die() { echo "waydroid-setup: $*" >&2; exit 1; }
+TMP=
+cleanup() { [ -z "$TMP" ] || { umount "$TMP/vendor" 2>/dev/null || true; rm -f "$TMP/$MESA"; rmdir "$TMP/vendor" "$TMP" 2>/dev/null || true; TMP=; }; }; trap cleanup EXIT
+props() { python3 - "$CFG" "$@" <<'P'
+import configparser, sys
+c = configparser.ConfigParser(); c.read(sys.argv[1])
+if 'properties' not in c: c['properties'] = {}
+for a in sys.argv[2:]:
+    k, _, v = a.partition('=')
+    if v: c['properties'][k] = v
+    else: c['properties'].pop(k, None)
+with open(sys.argv[1], 'w') as f: c.write(f)
+P
+}
+apply() { waydroid upgrade -o >/dev/null 2>&1 || true; systemctl restart waydroid-container; }
+layer_off() { local x; [ ! -f $LIB/files ] || while read -r x; do rm -f "$O/$x"; done < $LIB/files; }
+
+command -v waydroid >/dev/null || die "install waydroid first (Fedora: dnf install waydroid)"
+grep -qw binder /proc/filesystems || die "this kernel has no binder. It needs CONFIG_ANDROID_BINDER_IPC_RUST (Linux 7.4 or newer) or CONFIG_ANDROID_BINDERFS"
+if [ "${1:-}" = --undo ]; then
+	waydroid container stop >/dev/null 2>&1 || true
+	layer_off; rm -f $O/etc/vintf/manifest.xml
+	props ro.hardware.gralloc= ro.hardware.egl= ro.hardware.vulkan= debug.stagefright.ccodec= debug.mesa.pan.i.want.a.broken.vulkan.driver=
+	apply; echo "Waydroid is as it was before."; exit 0
+fi
+[ -z "${1:-}" ] || { sed -n '2,3s/^# //p' "$0"; exit 1; }
+
+if [ ! -s $W/images/system.img ]; then
+	read -r -p "Waydroid has no Android yet. Download it now from ota.waydro.id (about 1 GB)? [y/N] " a; [ "$a" = y ] || exit 1
+	waydroid init -s VANILLA -c https://ota.waydro.id/system -v https://ota.waydro.id/vendor
+fi
+waydroid container stop >/dev/null 2>&1 || true
+TMP=$(mktemp -d /run/waydroid-setup.XXXX); MNT=$TMP/vendor; mkdir "$MNT"; mount -o ro,loop,noload $W/images/vendor.img "$MNT" 2>/dev/null || mount -o ro,loop $W/images/vendor.img "$MNT"
+
+rm -f $O/etc/vintf/manifest.xml
+if grep -q '<name>android.hardware.media.omx</name>' "$MNT/etc/vintf/manifest.xml" && ! ls "$MNT"/bin/hw/*omx* >/dev/null 2>&1; then
+	mkdir -p $O/etc/vintf
+	python3 - "$MNT/etc/vintf/manifest.xml" $O/etc/vintf/manifest.xml <<'P'
+import re, sys
+s = open(sys.argv[1]).read()
+n, c = re.subn(r'\s*<hal format="hidl"[^>]*>\s*<name>android\.hardware\.media\.omx</name>.*?</hal>', '', s, flags=re.S)
+assert c == 1 and n.rstrip().endswith('</manifest>')
+open(sys.argv[2], 'w').write(n)
+P
+	props debug.stagefright.ccodec=4; say "storage and media: fixed the list of services"
+else say "storage and media: the image is fine"; fi
+
+if ! ls -d /sys/bus/platform/drivers/panthor/*.gpu >/dev/null 2>&1; then say "graphics: no panthor GPU here, left as it is"
+else
+	have=$(grep -aoE 'Mesa [0-9]+\.[0-9]+' "$MNT/lib64/libgallium_dri.so" 2>/dev/null | head -1 | cut -d' ' -f2 || true)
+	if [ -n "$have" ] && [ "$(printf '%s\n26.3\n' "$have" | sort -V | head -1)" = 26.3 ]; then layer_off; say "graphics: the image has Mesa $have, nothing to add"
+	elif ! grep -q '^ro.vndk.version=33$' "$MNT/build.prop"; then die "graphics: this Mesa is only for Android 13 images"
+	else
+		[ ! -d "$MNT/lib/egl" ] || say "graphics: 32 bit apps in this image keep the old Mesa and may not draw"
+		if [ -f "$HERE/$MESA" ]; then cp "$HERE/$MESA" "$TMP/$MESA"
+		else say "graphics: downloading $URL"; curl -fsSL -o "$TMP/$MESA" "$URL" || die "the download did not work"; fi
+		echo "$SHA256  $TMP/$MESA" | sha256sum --check --status || die "$MESA has the wrong checksum, nothing was changed in the graphics"
+		layer_off; rm -rf $LIB; mkdir -p $LIB; tar --no-same-owner -xzf "$TMP/$MESA" -C $LIB
+		while read -r f; do install -D -m644 "$LIB/vendor/$f" "$O/$f"; done < $LIB/files
+		say "graphics: $(cat $LIB/VERSION) instead of $have"
+	fi
+	# The Vulkan driver for this GPU is not finished and wants to be asked by name. Leave the last one empty if apps have trouble.
+	props ro.hardware.gralloc=minigbm_gbm_mesa ro.hardware.egl=mesa ro.hardware.vulkan=panfrost debug.mesa.pan.i.want.a.broken.vulkan.driver=1
+fi
+cleanup; apply
+echo "Done. Open Waydroid."

@@ -1,0 +1,14 @@
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -344,7 +344,10 @@
+    }
+ 
+    if (queue->flags & UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY) {
+-#if defined(__linux__) && defined(SCHED_BATCH)
++      /* The seccomp filter of the Android media codec service does not allow
++       * sched_setscheduler() and kills the process.
++       */
++#if defined(__linux__) && defined(SCHED_BATCH) && !DETECT_OS_ANDROID
+       struct sched_param sched_param = {0};
+ 
+       /* The nice() function can only set a maximum of 19.
