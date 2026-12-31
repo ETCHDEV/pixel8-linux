@@ -8,17 +8,21 @@
 #      Android waits for it for ever otherwise, and with it the storage, the Files app and all media
 #   3. puts a newer Mesa in, if the image has one that does not know the GPU (downloads it, 9 MB, if it is not next to
 #      this script)
-#   4. the settings for these
+#   4. the cameras, on phones with a Google Tensor chip: libcamera as Android's camera service (downloads it, 3 MB, too)
+#   5. the settings for these
 # Run it again after "waydroid upgrade".
 set -euo pipefail
 [ $EUID = 0 ] || exec sudo "$0" "$@"
-HERE=$(dirname "$(readlink -f "$0")"); W=/var/lib/waydroid; O=$W/overlay/vendor; LIB=/usr/local/lib/waydroid-mesa; CFG=$W/waydroid.cfg; MNT=
-MESA=mesa-26.3.2-android13-arm64.tgz
-URL=https://github.com/ETCHDEV/waydroid-mali/releases/download/v1/$MESA
-SHA256=0963636083047967ec3c75ab20402c925770bae2f166f3cfefb95a679454d67d
+HERE=$(dirname "$(readlink -f "$0")"); W=/var/lib/waydroid; O=$W/overlay/vendor; LIB=/usr/local/lib/waydroid-mesa; CAMLIB=/usr/local/lib/waydroid-camera; CFG=$W/waydroid.cfg; MNT=
+MESA=mesa-26.3.2-android13-arm64-r2.tgz
+URL=https://github.com/ETCHDEV/waydroid-mali/releases/download/v2/$MESA
+SHA256=6b2ec2774838df1564d4ebda3a255e2563c32b18bb8f6306f083dee7c8da948a
+CAMERA=camera-0.8.0-android13-arm64.tgz
+CAMURL=https://github.com/ETCHDEV/waydroid-mali/releases/download/v2/$CAMERA
+CAMSHA256=41a3a61972df7fce9ffe5a68ef807efdbbe879b5071bcdfc71dee6c312971d7f
 say() { echo "  $*"; }; die() { echo "waydroid-setup: $*" >&2; exit 1; }
 TMP=
-cleanup() { [ -z "$TMP" ] || { umount "$TMP/vendor" 2>/dev/null || true; rm -f "$TMP/$MESA"; rmdir "$TMP/vendor" "$TMP" 2>/dev/null || true; TMP=; }; }; trap cleanup EXIT
+cleanup() { [ -z "$TMP" ] || { umount "$TMP/vendor" 2>/dev/null || true; rm -f "$TMP/$MESA" "$TMP/$CAMERA"; rmdir "$TMP/vendor" "$TMP" 2>/dev/null || true; TMP=; }; }; trap cleanup EXIT
 props() { python3 - "$CFG" "$@" <<'P'
 import configparser, sys
 c = configparser.ConfigParser(); c.read(sys.argv[1])
@@ -31,14 +35,29 @@ with open(sys.argv[1], 'w') as f: c.write(f)
 P
 }
 apply() { waydroid upgrade -o >/dev/null 2>&1 || true; systemctl restart waydroid-container; }
-layer_off() { local x; [ ! -f $LIB/files ] || while read -r x; do rm -f "$O/$x"; done < $LIB/files; }
+layer_off() { local x; [ ! -f "$1/files" ] || while read -r x; do rm -f "$O/$x"; done < "$1/files"; }
+# file, address, checksum, folder: get a layer and unpack it
+layer_get() {
+	if [ -f "$HERE/$1" ]; then cp "$HERE/$1" "$TMP/$1"
+	else say "downloading $2"; curl -fsSL -o "$TMP/$1" "$2" || die "the download did not work"; fi
+	echo "$3  $TMP/$1" | sha256sum --check --status || die "$1 has the wrong checksum, nothing was changed there"
+	layer_off "$4"; rm -rf "$4"; mkdir -p "$4"; tar --no-same-owner -xzf "$TMP/$1" -C "$4"
+}
+# Waydroid only hands the video devices to Android, but a phone camera has more. It forgets these lines in an upgrade.
+camera_nodes() {
+	local f=$W/lxc/waydroid/config_nodes n
+	[ -f $f ] || return 0
+	sed -i -E '\,^lxc.mount.entry = /dev/(media[0-9]|v4l-subdev),d' $f
+	[ "$1" = on ] || return 0
+	for n in /dev/media[0-9]* /dev/v4l-subdev*; do [ ! -c "$n" ] || echo "lxc.mount.entry = $n ${n#/} none bind,create=file,optional 0 0" >> $f; done
+}
 
 command -v waydroid >/dev/null || die "install waydroid first (Fedora: dnf install waydroid)"
 grep -qw binder /proc/filesystems || die "this kernel has no binder. It needs CONFIG_ANDROID_BINDER_IPC_RUST (Linux 7.4 or newer) or CONFIG_ANDROID_BINDERFS"
 if [ "${1:-}" = --undo ]; then
 	waydroid container stop >/dev/null 2>&1 || true
-	layer_off; rm -f $O/etc/vintf/manifest.xml
-	props ro.hardware.gralloc= ro.hardware.egl= ro.hardware.vulkan= debug.stagefright.ccodec= debug.mesa.pan.i.want.a.broken.vulkan.driver=
+	layer_off $LIB; layer_off $CAMLIB; camera_nodes off; rm -f $O/etc/vintf/manifest.xml
+	props ro.hardware.gralloc= ro.hardware.egl= ro.hardware.vulkan= debug.stagefright.ccodec= debug.stagefright.c2inputsurface= debug.mesa.pan.i.want.a.broken.vulkan.driver=
 	apply; echo "Waydroid is as it was before."; exit 0
 fi
 [ -z "${1:-}" ] || { sed -n '2,3s/^# //p' "$0"; exit 1; }
@@ -60,25 +79,37 @@ n, c = re.subn(r'\s*<hal format="hidl"[^>]*>\s*<name>android\.hardware\.media\.o
 assert c == 1 and n.rstrip().endswith('</manifest>')
 open(sys.argv[2], 'w').write(n)
 P
-	props debug.stagefright.ccodec=4; say "storage and media: fixed the list of services"
+	# without that service only this way of recording a video is left
+	props debug.stagefright.ccodec=4 debug.stagefright.c2inputsurface=-1; say "storage and media: fixed the list of services"
 else say "storage and media: the image is fine"; fi
 
 if ! ls -d /sys/bus/platform/drivers/panthor/*.gpu >/dev/null 2>&1; then say "graphics: no panthor GPU here, left as it is"
 else
 	have=$(grep -aoE 'Mesa [0-9]+\.[0-9]+' "$MNT/lib64/libgallium_dri.so" 2>/dev/null | head -1 | cut -d' ' -f2 || true)
-	if [ -n "$have" ] && [ "$(printf '%s\n26.3\n' "$have" | sort -V | head -1)" = 26.3 ]; then layer_off; say "graphics: the image has Mesa $have, nothing to add"
+	if [ -n "$have" ] && [ "$(printf '%s\n26.3\n' "$have" | sort -V | head -1)" = 26.3 ]; then layer_off $LIB; say "graphics: the image has Mesa $have, nothing to add"
 	elif ! grep -q '^ro.vndk.version=33$' "$MNT/build.prop"; then die "graphics: this Mesa is only for Android 13 images"
 	else
 		grep -q '^arch = arm64_only$' $CFG || say "graphics: 32 bit apps in this image keep the old Mesa and may not draw"
-		if [ -f "$HERE/$MESA" ]; then cp "$HERE/$MESA" "$TMP/$MESA"
-		else say "graphics: downloading $URL"; curl -fsSL -o "$TMP/$MESA" "$URL" || die "the download did not work"; fi
-		echo "$SHA256  $TMP/$MESA" | sha256sum --check --status || die "$MESA has the wrong checksum, nothing was changed in the graphics"
-		layer_off; rm -rf $LIB; mkdir -p $LIB; tar --no-same-owner -xzf "$TMP/$MESA" -C $LIB
+		layer_get $MESA "$URL" $SHA256 $LIB
 		while read -r f; do install -D -m644 "$LIB/vendor/$f" "$O/$f"; done < $LIB/files
 		say "graphics: $(cat $LIB/VERSION) instead of $have"
 	fi
 	# The Vulkan driver for this GPU is not finished and wants to be asked by name. Leave the last one empty if apps have trouble.
 	props ro.hardware.gralloc=minigbm_gbm_mesa ro.hardware.egl=mesa ro.hardware.vulkan=panfrost debug.mesa.pan.i.want.a.broken.vulkan.driver=1
 fi
-cleanup; apply
+
+CAMERAS=off
+if ! tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -q '^google,gs' || ! ls /dev/media[0-9]* >/dev/null 2>&1; then
+	layer_off $CAMLIB; say "cameras: none that this knows, left as it is"
+elif ls "$MNT"/bin/hw/android.hardware.camera.provider* >/dev/null 2>&1; then
+	layer_off $CAMLIB; say "cameras: the image has a camera service of its own"
+elif ! grep -q '^ro.vndk.version=33$' "$MNT/build.prop"; then say "cameras: this service is only for Android 13 images"
+else
+	layer_get $CAMERA "$CAMURL" $CAMSHA256 $CAMLIB
+	while read -r f; do m=644; case $f in bin/*) m=755;; esac; install -D -m$m "$CAMLIB/vendor/$f" "$O/$f"; done < $CAMLIB/files
+	# Android knows no group "video", so its number has to do, and each distribution has another
+	sed -i "s/@VIDEO@/$(stat -c %g "$(ls /dev/media[0-9]* | head -1)")/" $O/etc/init/android.hardware.camera.provider-service.libcamera.rc
+	CAMERAS=on; say "cameras: $(cat $CAMLIB/VERSION)"
+fi
+cleanup; apply; camera_nodes $CAMERAS; systemctl restart waydroid-container
 echo "Done. Open Waydroid."

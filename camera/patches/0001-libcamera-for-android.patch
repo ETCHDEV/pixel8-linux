@@ -1,0 +1,289 @@
+diff --git a/meson.build b/meson.build
+index e0ef69ed..7fb3b4f7 100644
+--- a/meson.build
++++ b/meson.build
+@@ -279,7 +279,7 @@ endif
+ # Create a symlink from the build root to the source root. This is used when
+ # running libcamera from the build directory to locate resources in the source
+ # directory (such as IPA configuration files).
+-run_command('ln', '-fsT', meson.project_source_root(), meson.project_build_root() / 'source',
++run_command('ln', '-fsn', meson.project_source_root(), meson.project_build_root() / 'source',
+             check : true)
+ 
+ configure_file(output : 'config.h', configuration : config_h)
+diff --git a/src/android/jpeg/exif.cpp b/src/android/jpeg/exif.cpp
+index c0452039..1eaae7a5 100644
+--- a/src/android/jpeg/exif.cpp
++++ b/src/android/jpeg/exif.cpp
+@@ -384,15 +384,15 @@ void Exif::setGPSLocation(const double *coords)
+ {
+ 	int deg, min, sec;
+ 
+-	std::tie<int, int, int>(deg, min, sec) = degreesToDMS(coords[0]);
++	std::tie<int, int, int>(deg, min, sec) = degreesToDMS(std::abs(coords[0]));
+ 	setString(EXIF_IFD_GPS, static_cast<ExifTag>(EXIF_TAG_GPS_LATITUDE_REF),
+-		  EXIF_FORMAT_ASCII, deg >= 0 ? "N" : "S");
++		  EXIF_FORMAT_ASCII, coords[0] >= 0 ? "N" : "S");
+ 	setGPSDMS(EXIF_IFD_GPS, static_cast<ExifTag>(EXIF_TAG_GPS_LATITUDE),
+ 		  std::abs(deg), min, sec);
+ 
+-	std::tie<int, int, int>(deg, min, sec) = degreesToDMS(coords[1]);
++	std::tie<int, int, int>(deg, min, sec) = degreesToDMS(std::abs(coords[1]));
+ 	setString(EXIF_IFD_GPS, static_cast<ExifTag>(EXIF_TAG_GPS_LONGITUDE_REF),
+-		  EXIF_FORMAT_ASCII, deg >= 0 ? "E" : "W");
++		  EXIF_FORMAT_ASCII, coords[1] >= 0 ? "E" : "W");
+ 	setGPSDMS(EXIF_IFD_GPS, static_cast<ExifTag>(EXIF_TAG_GPS_LONGITUDE),
+ 		  std::abs(deg), min, sec);
+ 
+diff --git a/src/ipa/exynos-becore/algorithms/af.cpp b/src/ipa/exynos-becore/algorithms/af.cpp
+index 90865bdc..b895fcc9 100644
+--- a/src/ipa/exynos-becore/algorithms/af.cpp
++++ b/src/ipa/exynos-becore/algorithms/af.cpp
+@@ -385,8 +385,12 @@ void Af::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 	}
+ 
+ 	if (!(stats->stats_type & EXYNOS_ISPFE_STATS_PDAF)) {
++		/* The sensor sends no phase at all, so go by contrast alone */
+ 		LOG(ExynosBECoreAf, Debug)
+ 			<< "No phase-detect grid in " << utils::hex(stats->stats_type);
++		if (state.af.state != controls::AfStateScanning)
++			startScan(context);
++		failScan(context, stats);
+ 		return;
+ 	}
+ 
+diff --git a/src/ipa/exynos-becore/algorithms/agc.cpp b/src/ipa/exynos-becore/algorithms/agc.cpp
+index 16c00b49..8a3258f5 100644
+--- a/src/ipa/exynos-becore/algorithms/agc.cpp
++++ b/src/ipa/exynos-becore/algorithms/agc.cpp
+@@ -102,6 +102,7 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 	mode_ = tuningData["meteringMode"].get<int32_t>(controls::AeMeteringModeMatrix);
+ 	context.ctrlMap[&controls::AeMeteringMode] =
+ 		ControlInfo(controls::AeMeteringModeValues, mode_);
++	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-2.0f, 2.0f, 0.0f);
+ 	/*
+ 	 * `AeEnable` is libcamera's shorthand for the two controls below and
+ 	 * they take precedence over it in the same request, so all three are
+@@ -232,6 +233,7 @@ int Agc::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 	state.agc.longRatio = 1.0;
+ 	longRatio_ = 1.0;
+ 	state.agc.meteringMode = mode_;
++	state.agc.exposureValue = 0.0f;
+ 	state.agc.constraintMode = constraintModes().begin()->first;
+ 	state.agc.exposureMode = exposureModeHelpers().begin()->first;
+ 	state.agc.flickerMode = flickerMode_;
+@@ -494,6 +496,10 @@ void Agc::queueRequest(IPAContext &context,
+ 	if (metering)
+ 		state.agc.meteringMode = *metering;
+ 
++	const auto &exposureValue = controls.get(controls::ExposureValue);
++	if (exposureValue)
++		state.agc.exposureValue = std::clamp(*exposureValue, -2.0f, 2.0f);
++
+ 	/*
+ 	 * **A mode nothing registered is not merely ignored downstream**, and
+ 	 * both of these are reachable from an application: libcamera validates
+@@ -623,6 +629,7 @@ void Agc::queueRequest(IPAContext &context,
+ 	}
+ 
+ 	frameContext.agc.meteringMode = state.agc.meteringMode;
++	frameContext.agc.exposureValue = state.agc.exposureValue;
+ 	frameContext.agc.constraintMode = state.agc.constraintMode;
+ 	frameContext.agc.exposureMode = state.agc.exposureMode;
+ 	frameContext.agc.flickerMode = state.agc.flickerMode;
+@@ -923,6 +930,7 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		.effectiveExposureValue = exposureTime * analogueGain,
+ 		.constraintModeIndex = static_cast<uint32_t>(frameContext.agc.constraintMode),
+ 		.exposureModeIndex = static_cast<uint32_t>(frameContext.agc.exposureMode),
++		.exposureCompensation = std::pow(2.0, frameContext.agc.exposureValue),
+ 	});
+ 	utils::Duration newExposureTime = ev.exposureTime;
+ 	double aGain = ev.analogueGain;
+diff --git a/src/ipa/exynos-becore/data/s5kgnk.yaml b/src/ipa/exynos-becore/data/imx386.yaml
+similarity index 99%
+copy from src/ipa/exynos-becore/data/s5kgnk.yaml
+copy to src/ipa/exynos-becore/data/imx386.yaml
+index b853b367..b078bc6c 100644
+--- a/src/ipa/exynos-becore/data/s5kgnk.yaml
++++ b/src/ipa/exynos-becore/data/imx386.yaml
+@@ -1,12 +1,8 @@
+ # SPDX-License-Identifier: CC0-1.0
+ #
+-# BE-core tuning for the Samsung S5KGNK, BORROWED from Steffen Deusch's
+-# Samsung S5KGN8 (s5kgn8.yaml) until the S5KGNK is calibrated: the
+-# auto-exposure, white balance, colour, demosaic, sharpening, noise and tone
+-# settings of a close relative, so the camera is usable.  Left out: lens
+-# shading, whose tables describe the other module's optics, and the
+-# phase-detect autofocus, which needs a phase-detect stream this sensor's
+-# link does not carry yet.  The colours are the S5KGN8's, not this sensor's.
++# BE-core tuning for the Sony IMX386, the rear ultrawide camera of the Pixel 8,
++# borrowed from s5kgnk.yaml until this sensor is calibrated. The colours are
++# not those of this sensor.
+ #
+ %YAML 1.1
+ ---
+@@ -4553,5 +4549,3 @@ algorithms:
+         16384
+       ]
+   - Af:
+-      slope: 0.00150
+-      invertPhase: true
+diff --git a/src/ipa/exynos-becore/data/meson.build b/src/ipa/exynos-becore/data/meson.build
+index 5ba3da66..8f9c088d 100644
+--- a/src/ipa/exynos-becore/data/meson.build
++++ b/src/ipa/exynos-becore/data/meson.build
+@@ -1,10 +1,12 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ conf_files = files([
++    'imx386.yaml',
+     'imx712.yaml',
+     'imx712_front.yaml',
+     'imx858.yaml',
+     'imx858_front.yaml',
++    's5k3j1.yaml',
+     's5kgn8.yaml',
+     's5kgnk.yaml',
+     'uncalibrated.yaml',
+diff --git a/src/ipa/exynos-becore/data/s5kgnk.yaml b/src/ipa/exynos-becore/data/s5k3j1.yaml
+similarity index 99%
+copy from src/ipa/exynos-becore/data/s5kgnk.yaml
+copy to src/ipa/exynos-becore/data/s5k3j1.yaml
+index b853b367..19bf2404 100644
+--- a/src/ipa/exynos-becore/data/s5kgnk.yaml
++++ b/src/ipa/exynos-becore/data/s5k3j1.yaml
+@@ -1,12 +1,8 @@
+ # SPDX-License-Identifier: CC0-1.0
+ #
+-# BE-core tuning for the Samsung S5KGNK, BORROWED from Steffen Deusch's
+-# Samsung S5KGN8 (s5kgn8.yaml) until the S5KGNK is calibrated: the
+-# auto-exposure, white balance, colour, demosaic, sharpening, noise and tone
+-# settings of a close relative, so the camera is usable.  Left out: lens
+-# shading, whose tables describe the other module's optics, and the
+-# phase-detect autofocus, which needs a phase-detect stream this sensor's
+-# link does not carry yet.  The colours are the S5KGN8's, not this sensor's.
++# BE-core tuning for the Samsung S5K3J1, the front camera of the Pixel 8,
++# borrowed from s5kgnk.yaml until this sensor is calibrated. The colours are
++# not those of this sensor.
+ #
+ %YAML 1.1
+ ---
+@@ -4552,6 +4548,3 @@ algorithms:
+         14376, 14645, 14908, 15166, 15419, 15667, 15910, 16149,
+         16384
+       ]
+-  - Af:
+-      slope: 0.00150
+-      invertPhase: true
+diff --git a/src/ipa/exynos-becore/ipa_context.h b/src/ipa/exynos-becore/ipa_context.h
+index e6332092..242bd483 100644
+--- a/src/ipa/exynos-becore/ipa_context.h
++++ b/src/ipa/exynos-becore/ipa_context.h
+@@ -145,6 +145,8 @@ struct IPAActiveState {
+ 		 */
+ 		double longRatio;
+ 		int32_t meteringMode;
++		/* What the application wants on top, in stops */
++		float exposureValue;
+ 		int32_t constraintMode;
+ 		int32_t exposureMode;
+ 		int32_t flickerMode;
+@@ -210,6 +212,8 @@ struct IPAFrameContext : public FrameContext {
+ 		int32_t exposure;
+ 		int32_t gainCode;
+ 		int32_t meteringMode;
++		/* What the application wants on top, in stops */
++		float exposureValue;
+ 		int32_t constraintMode;
+ 		int32_t exposureMode;
+ 		int32_t flickerMode;
+diff --git a/src/ipa/libipa/agc_mean_luminance.cpp b/src/ipa/libipa/agc_mean_luminance.cpp
+index cdfca47a..9cbd421c 100644
+--- a/src/ipa/libipa/agc_mean_luminance.cpp
++++ b/src/ipa/libipa/agc_mean_luminance.cpp
+@@ -558,6 +558,9 @@ double AgcMeanLuminance::constraintClampGain(const Params &params, double gain)
+ 
+ 		double target = constraint.yTarget.eval(
+ 			constraint.yTarget.domain().clamp(lux));
++		/* Or a lower bound takes back what the compensation asked for */
++		target = std::min(target * params.exposureCompensation,
++				  std::max(target, kMaxRelativeLuminanceTarget));
+ 		double newGain = target * params.yHist.bins() /
+ 				 params.yHist.interQuantileMean(constraint.qLo, constraint.qHi);
+ 
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 113b6089..c24d86f2 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -628,6 +628,19 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx355", CameraSensorHelperImx355)
+ 
++class CameraSensorHelperImx386 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx386()
++	{
++		/* 64 at 10 bits. */
++		blackLevel_ = 4096;
++		/* gain = 512 / (512 - code) */
++		gain_ = AnalogueGainLinear{ 0, 512, -1, 512 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx386", CameraSensorHelperImx386)
++
+ class CameraSensorHelperImx415 : public CameraSensorHelper
+ {
+ public:
+@@ -832,6 +845,19 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov5640", CameraSensorHelperOv5640)
+ 
++class CameraSensorHelperS5k3j1 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5k3j1()
++	{
++		/* 64 at 10 bits. */
++		blackLevel_ = 4096;
++		/* gain = code / 32 */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5k3j1", CameraSensorHelperS5k3j1)
++
+ class CameraSensorHelperS5kgnk : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/libcamera/base/thread.cpp b/src/libcamera/base/thread.cpp
+index b204355a..7bf8a7b1 100644
+--- a/src/libcamera/base/thread.cpp
++++ b/src/libcamera/base/thread.cpp
+@@ -462,7 +462,11 @@ void Thread::setThreadAffinityInternal()
+ 		return;
+ 
+ 	const cpu_set_t &cpuset = data_->cpuset_.value();
++#if defined(__ANDROID__)
++	sched_setaffinity(pthread_gettid_np(thread_.native_handle()), sizeof(cpuset), &cpuset);
++#else
+ 	pthread_setaffinity_np(thread_.native_handle(), sizeof(cpuset), &cpuset);
++#endif
+ }
+ 
+ /**
+diff --git a/src/libcamera/ipa_manager.cpp b/src/libcamera/ipa_manager.cpp
+index 0fd17e58..3cd8edf0 100644
+--- a/src/libcamera/ipa_manager.cpp
++++ b/src/libcamera/ipa_manager.cpp
+@@ -288,7 +288,10 @@ IPAModule *IPAManager::module(const char *name, uint32_t minVersion,
+ 
+ bool IPAManager::isSignatureValid([[maybe_unused]] IPAModule *ipa) const
+ {
+-#if HAVE_IPA_PUBKEY
++#if defined(__ANDROID__)
++	/* The modules come from the same read-only vendor image as this library */
++	return true;
++#elif HAVE_IPA_PUBKEY
+ 	if (forceIsolation_) {
+ 		LOG(IPAManager, Debug)
+ 			<< "Isolation of IPA module " << ipa->path()

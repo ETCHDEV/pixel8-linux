@@ -1,0 +1,7 @@
+service vendor.camera-provider-libcamera /vendor/bin/hw/android.hardware.camera.provider-service.libcamera
+    interface aidl android.hardware.camera.provider.ICameraProvider/internal/0
+    class hal
+    user cameraserver
+    group audio camera input drmrpc @VIDEO@
+    ioprio rt 4
+    capabilities SYS_NICE

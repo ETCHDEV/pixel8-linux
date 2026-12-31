@@ -1,0 +1,59 @@
+gbm: map the buffers of minigbm on Android whatever their stride is
+
+Waydroid imports photos as one row of R8 pixels, and video with the width of the
+picture as its stride. The Mali driver refuses both, so apps cannot read photos.
+
+--- a/src/gbm/backends/dri/gbm_dri.c
++++ b/src/gbm/backends/dri/gbm_dri.c
+@@ -48,6 +48,7 @@
+ #include "kopper_interface.h"
+ #include "loader.h"
+ #include "util/u_debug.h"
++#include "util/detect_os.h"
+ #include "util/macros.h"
+ #include "dri_util.h"
+ #include "pipe/p_screen.h"
+@@ -775,15 +776,34 @@
+        * the sARGB format. */
+       fourcc = core->v0.format_canonicalize(fd_data->format);
+ 
+-      image = dri2_from_dma_bufs(dri->screen, fd_data->width,
+-                                                 fd_data->height, fourcc,
+-                                                 fd_data->modifier,
+-                                                 fd_data->fds,
+-                                                 fd_data->num_fds,
+-                                                 fd_data->strides,
+-                                                 fd_data->offsets,
+-                                                 0, 0, 0, 0,
+-                                                 0, &error, NULL);
++      uint32_t width = fd_data->width, height = fd_data->height;
++      int stride0 = fd_data->strides[0];
++
++#if DETECT_OS_ANDROID
++      /* minigbm maps photos (one row of up to many MB) and the planes of video
++       * as R8 with a stride that the GPU does not take. Only the CPU uses such
++       * an image, and always from its start, so any shape of this size will do.
++       */
++      if (fourcc == DRM_FORMAT_R8 && fd_data->num_fds == 1 &&
++          fd_data->modifier == DRM_FORMAT_MOD_LINEAR && !fd_data->offsets[0] &&
++          ((uint32_t)stride0 < width || stride0 % 64)) {
++         off_t size = lseek(fd_data->fds[0], 0, SEEK_END);
++
++         if (size >= 4096 && size / 4096 <= 65535) {
++            width = stride0 = 4096;
++            height = size / 4096;
++         }
++      }
++#endif
++
++      image = dri2_from_dma_bufs(dri->screen, width, height, fourcc,
++                                 fd_data->modifier,
++                                 fd_data->fds, fd_data->num_fds,
++                                 fd_data->num_fds == 1 ? &stride0 :
++                                                         fd_data->strides,
++                                 fd_data->offsets,
++                                 0, 0, 0, 0,
++                                 0, &error, NULL);
+       if (image == NULL) {
+          errno = ENOSYS;
+          return NULL;
