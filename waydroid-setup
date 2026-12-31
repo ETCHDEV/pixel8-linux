@@ -69,7 +69,7 @@ else
 	if [ -n "$have" ] && [ "$(printf '%s\n26.3\n' "$have" | sort -V | head -1)" = 26.3 ]; then layer_off; say "graphics: the image has Mesa $have, nothing to add"
 	elif ! grep -q '^ro.vndk.version=33$' "$MNT/build.prop"; then die "graphics: this Mesa is only for Android 13 images"
 	else
-		[ ! -d "$MNT/lib/egl" ] || say "graphics: 32 bit apps in this image keep the old Mesa and may not draw"
+		grep -q '^arch = arm64_only$' $CFG || say "graphics: 32 bit apps in this image keep the old Mesa and may not draw"
 		if [ -f "$HERE/$MESA" ]; then cp "$HERE/$MESA" "$TMP/$MESA"
 		else say "graphics: downloading $URL"; curl -fsSL -o "$TMP/$MESA" "$URL" || die "the download did not work"; fi
 		echo "$SHA256  $TMP/$MESA" | sha256sum --check --status || die "$MESA has the wrong checksum, nothing was changed in the graphics"
