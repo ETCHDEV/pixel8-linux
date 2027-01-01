@@ -35,6 +35,9 @@ fetch "https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/$version/pipew
 cd "$WORK/pipewire"
 # The newer libcamera has other names for these
 sed -i -E 's/properties::CameraLocation(Front|Back|External)/properties::Location\1/' spa/plugins/libcamera/*.cpp
+if grep -q 'libcamera::Span<' spa/plugins/libcamera/*.cpp; then
+	sed -i 's/libcamera::Span</std::span</; 1i #include <span>' spa/plugins/libcamera/libcamera-source.cpp
+fi
 export PKG_CONFIG_PATH="$TO/lib/pkgconfig"
 run "preparing the plugin of PipeWire" meson setup build --prefix="$TO" --libdir=lib --buildtype=release -Dauto_features=disabled \
 	-Dspa-plugins=enabled -Dlibcamera=enabled -Dsession-managers= -Dexamples=disabled -Dtests=disabled -Dman=disabled -Ddocs=disabled

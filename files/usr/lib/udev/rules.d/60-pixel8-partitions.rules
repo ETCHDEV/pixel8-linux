@@ -1,0 +1,17 @@
+# The storage of the phone has the bootloader, the calibration, the identity of the modem and Android. A wrong write there
+# can make the phone unusable, and no system can bring these back. So every partition but "linux" can only be read, and
+# file managers do not show them. This is against accidents: root can lift it for one partition with "blockdev --setrw",
+# until the next start
+ACTION!="add|change", GOTO="pixel8_partitions_end"
+SUBSYSTEM!="block", GOTO="pixel8_partitions_end"
+KERNEL!="sd*", GOTO="pixel8_partitions_end"
+SUBSYSTEMS=="platform", DRIVERS=="exynos-ufshc|ufshcd-*", ENV{pixel8_storage}="1"
+ENV{pixel8_storage}!="1", GOTO="pixel8_partitions_end"
+ENV{PARTNAME}=="linux", GOTO="pixel8_partitions_end"
+
+ENV{UDISKS_IGNORE}="1"
+ENV{DEVTYPE}=="partition", RUN+="/usr/sbin/blockdev --setro $devnode"
+# The other disks are only the bootloader. Not sda: that would count for all of its partitions, also for "linux"
+ENV{DEVTYPE}=="disk", KERNEL!="sda", RUN+="/usr/sbin/blockdev --setro $devnode"
+
+LABEL="pixel8_partitions_end"

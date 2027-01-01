@@ -1,0 +1,13 @@
+# Nothing from Ubuntu 27.04 ...
+Package: *
+Pin: release n=tenacious
+Pin-Priority: -1
+
+Package: *
+Pin: release n=tenacious-proposed
+Pin-Priority: -1
+
+# ... except for Mesa
+Package: src:mesa:any
+Pin: version 26.3.*
+Pin-Priority: 990

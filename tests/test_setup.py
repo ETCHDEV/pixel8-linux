@@ -784,6 +784,17 @@ class Speaker(Phone):
 
 
 class Rules(unittest.TestCase):
+    def test_only_the_partition_of_linux_can_be_written(self):
+        with open(FILES + '/usr/lib/udev/rules.d/60-pixel8-partitions.rules') as f:
+            rules = [line for line in f.read().split('\n') if line and line[0] != '#']
+        linux = rules.index('ENV{PARTNAME}=="linux", GOTO="pixel8_partitions_end"')
+        locks = [i for i, rule in enumerate(rules) if '--setro' in rule]
+        self.assertEqual(len(locks), 2)
+        self.assertLess(linux, min(locks))
+        # A whole disk that is locked takes its partitions along, so never the one with "linux"
+        for i in locks:
+            self.assertTrue('=="partition"' in rules[i] or 'KERNEL!="sda"' in rules[i], rules[i])
+
     def test_the_card_starts_the_service_each_time(self):
         with open(FILES + '/usr/lib/udev/rules.d/99-pixel8-speaker.rules') as f:
             rule = f.read()

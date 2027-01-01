@@ -17,6 +17,8 @@ Run it on the phone, then restart. It fetches this repository, installs missing 
 | | charging and speed by the temperature of the case | the numbers are Android's for this phone |
 | | sleep by itself, and the screen on for a call | the modem wakes the phone often, and GNOME's power service gets stuck after that |
 | | automatic brightness that leaves out the light of the screen | the sensor sits below the screen |
+| | no accidents: all partitions but the one of Linux can only be read and are hidden in file managers | the bootloader, the calibration and the modem's identity are on the same storage |
+| `graphics` | the graphics chip on Ubuntu 26.10 | it needs Mesa 26.3. This takes the finished package of Ubuntu 27.04, and nothing else from there |
 | `modem` | calls with and without VoLTE, texts, mobile data | the plugin for this modem is not in the official ModemManager yet |
 | `camera` | all three cameras with autofocus, in apps that use PipeWire | the official libcamera does not know these camera blocks yet |
 | `waydroid` | Android apps with the graphics chip, storage, video, cameras | see [`waydroid`](waydroid), not part of the one command |
@@ -35,17 +37,17 @@ sudo /opt/pixel8/bin/pixel8-setup undo      # out again, and the files from befo
 - What is built goes to `/opt/pixel8`. No program of the distribution is replaced, so updates do not break it, and nothing here breaks updates. After an update of PipeWire run `camera` again
 - The other files go below `/usr`, the lists are in `/var/lib/pixel8/setup`
 - `undo` leaves the firmware and the calibration, which the kernel needs, the settings that the modem saved in `/var/lib/exynos-modem`, and the packages
-- Android's partitions are only read. The modem's identity stays in memory and is never shown
+- Android's partitions are only read, and a rule keeps others from writing there by accident. Root can still lift it with `blockdev --setrw`. The modem's identity stays in memory and is never shown
 - The sleep by itself comes from systemd, 10 minutes after the screen went dark. So the setting of GNOME and Phosh for it is off, and has to stay off. For another time put `IdleActionSec=` into a file in `/etc/systemd/logind.conf.d`
 
 ## What you need
 - A Pixel 8 with the kernel above and with Android still on one of its slots, for the firmware. The Pixel 8 Pro and 8a stop with a message: their speakers and their heat need other numbers, which nobody has tried
-- systemd. On a distribution with `dnf` the packages come by themselves, on others the script says what is needed
-- Mesa 26.3 or newer for the graphics
-- SELinux that reports and does not block (`enforcing=0`). Nobody has tried it with SELinux that blocks, as Fedora has it. The script says so if it finds that
+- systemd. With `dnf` or `apt` the packages come by themselves, on others the script says what is needed
+- Mesa 26.3 or newer for the graphics. Fedora 45 has it, for Ubuntu 26.10 see `graphics` above
+- SELinux that reports and does not block (`enforcing=0`). Nobody has tried it with SELinux that blocks, as Fedora has it. The script says so if it finds that. Ubuntu does not use it
 - A kernel of your own needs `FW_LOADER_COMPRESS_XZ`, `FW_LOADER_COMPRESS_ZSTD`, `BLK_DEV_DM`, `PM_WAKELOCKS`, `PM_DEBUG`, `DEBUG_FS` and `RTC_CLASS`. Without `PM_DEBUG` some wake-ups that matter are slept over
 
-Tested on one Pixel 8 with Fedora 45 and Phosh.
+Tested on one Pixel 8 with Fedora 45 and Ubuntu 26.10, both with Phosh.
 
 ## Not in here
 - **Fingerprint:** it writes to the secure storage of the phone for good, which is nothing for a script that runs by itself

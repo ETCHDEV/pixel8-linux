@@ -1,0 +1,7 @@
+# The graphics chip of the Pixel 8 needs Mesa 26.3, and Ubuntu 26.10 has 26.2. This is the finished package of Ubuntu 27.04.
+# preferences.d/pixel8-mesa sees to it that nothing else comes from there
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu/
+Suites: tenacious tenacious-proposed
+Components: main
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
