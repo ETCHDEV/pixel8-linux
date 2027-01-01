@@ -1,0 +1,613 @@
+#!/usr/bin/python3
+"""The suspend step of the system, in place of systemd-sleep.
+
+The modem wakes the phone every now and then for its own reasons. Sleep again
+right here then, so that the rest of the system does not notice and nothing
+reconnects, unless there is a call, a text, an alarm, a key press, a cable, a
+nearly empty battery, or somebody who keeps the phone awake.
+
+Sleep decides, Phone does what has to do with the system, so that the tests can
+put a pretend phone in its place (tests/test_suspend.py).
+
+  suspend             sleep until somebody needs the phone
+  suspend --restore   screen, touch and programs back, after this was killed
+"""
+import errno
+import glob
+import os
+import re
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+MM = 'org.freedesktop.ModemManager1'
+# Interrupts that wake the phone without anybody waiting for it
+MODEM = 's5xxx-wakeup'
+BACKGROUND = {MODEM, 'aoc-mbox', 'max170xx_battery', ''}
+# The chips of the USB port, on whichever bus. They also report other things than a cable
+USB = re.compile(r'\d+-(0025|0066(-topsys)?)')
+WAIT = 1.5              # seconds in which a call or text has to show up after a wake-up
+SOON = 3                # an alarm this close counts as now, the kernel does not sleep for less than 2 s
+LOCK_WAIT = 30          # seconds to wait for a program that keeps the phone awake
+DRIVER_WAIT = 5         # the same for a driver
+MAX_FAILS = 3           # sleeps in a row that the kernel refused
+MAX_BUSY = 8            # the same if something was just going on, or woke the phone at once
+MAX_STRICT = 4          # from here on sleep in spite of wakeup events, or a busy driver could stop it for good
+BATTERY_MARKS = (5, 2, 1, 0)    # percent, when the system has to know
+
+RTC, PROC, POWER = '/sys/class/rtc', '/proc', '/sys/power'
+STATE = POWER + '/state'
+SAVED = '/run/pixel8/suspend-restore'
+HOOKS = ('/usr/lib/systemd/system-sleep', '/lib/systemd/system-sleep')
+SLICE = 'user.slice'
+TIMER = re.compile(r'clockid: [89]\nticks: (\d+)\n(?:.*\n)*?it_value: \((\d+), (\d+)\)')
+KERNEL_TIMER = re.compile(r'<(\w+)>, alarmtimer_fired.*\n.*\[in -?\d+ to (-?\d+) nsecs\]')
+EVENT = struct.Struct('llHHi')
+EV_KEY, TOUCH_KEYS, ABS_MT_POSITION_X, DIRECT = 1, range(0x140, 0x150), 53, 1
+RINGING = {3, 6}        # states of a call: coming in, waiting
+STOP = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+class Alarms:
+    """When programs want to be woken. Ask rang() before update(), which forgets what is over."""
+    def __init__(self):
+        self.due = {}
+        self.unread = {}
+
+    def rang(self, now):
+        return any(due - now <= SOON for due in self.due.values())
+
+    def update(self, seen, now, first=False):
+        """seen: {name: (seconds left or None, how often it rang without being read)}
+
+        Returns whether one rang that nobody has noticed. What is old at the
+        start belongs to a program that never reads its timer.
+        """
+        self.due = {n: now + left for n, (left, _) in seen.items() if left is not None}
+        old = {n: ticks for n, (_, ticks) in seen.items()} if first else self.unread
+        self.unread = {n: min(ticks, old.get(n, 0)) for n, (_, ticks) in seen.items()}
+        return any(ticks > self.unread[n] for n, (_, ticks) in seen.items())
+
+
+class Sleep:
+    def __init__(self, phone, calls_known=True):
+        self.phone = phone
+        # With nobody to tell about calls, each word of the modem can be one
+        self.background = BACKGROUND if calls_known else BACKGROUND - {MODEM, ''}
+        self.alarms = Alarms()
+        self.sleeps = 0
+        self.slept = 0.0
+        self.failed = False
+        self.count = None
+        self.busy_drivers = set()
+
+    def prepare(self):
+        """How things are at the start. To be called while all programs still run."""
+        p = self.phone
+        self.plugged = p.cable()
+        self.level = None       # of the battery, from the last time that counted
+        self.battery_low()
+        seen = p.alarms(search=True)
+        if any(ticks for _, ticks in seen.values()):
+            p.wait(.3)          # for the program to read it
+            seen = p.alarms(search=True)
+        self.alarms.update(seen, p.now(), first=True)
+        return self.settle()
+
+    def look(self):
+        """A reason to wake up. Cheap, called all the time."""
+        p = self.phone
+        return p.told_to_stop() or p.key() or p.message() or ('alarm' if self.alarms.rang(p.now()) else None)
+
+    def check(self, search=False):
+        """The same, with all that takes longer. To be called right before a sleep."""
+        p = self.phone
+        why = self.look()
+        if why:
+            return why
+        if self.alarms.update(p.alarms(search), p.now()) or self.alarms.rang(p.now()):
+            return 'alarm'
+        if p.ringing():
+            return 'call'
+        if self.cable_changed():
+            return 'usb cable'
+        if self.battery_low():
+            return 'low battery'
+        if not p.can_sleep():
+            return self.give_up('sleep is switched off')
+        return self.look()
+
+    def battery_low(self):
+        """Only as a mark is passed, or the phone would not sleep any more below the first.
+
+        A weak port can say that it charges the phone and then not do it, with
+        the cable still in. So the level also counts from before that.
+        """
+        level, falling = self.phone.battery()
+        if level is None:
+            return False
+        if self.level is None or not falling and level > self.level:
+            self.level = level
+        return falling and any(level <= m < self.level for m in BATTERY_MARKS)
+
+    def cable_changed(self):
+        def other():
+            (partners, power), (partners_before, before) = self.phone.cable(), self.plugged
+            return partners != partners_before or any(power[k] != before[k] for k in power.keys() & before.keys())
+        if not other():
+            return False
+        self.phone.wait(.5)     # not only for a moment
+        return other()
+
+    def wait(self, seconds):
+        p = self.phone
+        end = p.now() + seconds
+        while p.now() < end:
+            why = self.look()
+            if why:
+                return why
+            p.wait(.05)
+        return self.look()
+
+    def settle(self):
+        """Wait until nobody keeps the phone awake. From then on the kernel counts new events."""
+        p = self.phone
+        start = p.now()
+        while True:
+            why = self.look()
+            if why:
+                return why
+            locks = p.locks()
+            self.count = None if locks else p.wakeup_count()
+            if self.count is not None:
+                return None
+            waited = p.now() - start
+            if locks and waited > LOCK_WAIT:
+                return self.give_up('kept awake by ' + ', '.join(locks))
+            if not locks:
+                busy = p.busy_drivers()
+                if waited > DRIVER_WAIT:
+                    self.busy_drivers |= busy
+                if waited > DRIVER_WAIT or busy and busy <= self.busy_drivers:
+                    return None
+            p.wait(.1)
+
+    def give_up(self, why):
+        self.failed = True
+        return why
+
+    def run(self):
+        """Sleep until there is a reason to wake up, and return it."""
+        p = self.phone
+        refused = busy = aborted = 0
+        search = True           # the alarms again, now that the programs are frozen
+        while True:
+            p.darken()
+            why = self.settle() or self.check(search)
+            if why:
+                return why
+            search = False
+            strict = aborted < MAX_STRICT and bool(self.count)
+            if strict and not p.expect_no_event(self.count):
+                error, slept = errno.EBUSY, 0
+            elif p.locks():     # taken this very moment
+                error, slept = errno.EBUSY, 0
+            else:
+                if not strict:
+                    p.allow_events()
+                before = p.asleep()
+                error = p.enter()
+                slept = p.asleep() - before
+                self.sleeps += 1
+                self.slept += slept
+            if error:
+                p.allow_events()
+            else:
+                p.darken()
+                why = self.look()
+                irq = p.wake_irq()
+                if why:
+                    return why
+                if USB.fullmatch(irq):
+                    why = self.wait(1)          # for a new cable to be recognized
+                    if why or self.cable_changed():
+                        return why or 'usb cable'
+                elif irq not in self.background:
+                    return irq
+
+            if slept >= .5:
+                refused = busy = aborted = 0
+            elif error in (0, errno.EBUSY):
+                busy += 1
+                aborted += error != 0
+            else:
+                refused += 1
+            if refused >= MAX_FAILS or busy >= MAX_BUSY:
+                return self.give_up(f'the phone does not sleep ({os.strerror(error) if error else "woken at once"})')
+            why = self.wait(WAIT + (refused + busy) / 2)
+            if why:
+                return why
+
+
+class Phone:
+    root = ''
+
+    def __init__(self):
+        self.inputs = {}
+        self.timers = []
+        self.bus = self.context = None
+        self.heard = None
+        self.stopped = False
+        self.watcher = None     # the process that cleans up after this one
+        self.dark = {}
+
+    # files
+
+    def read(self, path):
+        try:
+            with open(self.root + path) as f:
+                return f.read().strip()
+        except (OSError, ValueError):
+            return ''
+
+    def write(self, path, value):
+        try:
+            with open(self.root + path, 'w') as f:
+                f.write(str(value))
+            return True
+        except OSError:
+            return False
+
+    def glob(self, pattern):
+        return sorted(p[len(self.root):] for p in glob.glob(self.root + pattern))
+
+    # time
+
+    def now(self):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+    def asleep(self):
+        return self.now() - time.clock_gettime(time.CLOCK_MONOTONIC)
+
+    def wait(self, seconds):
+        time.sleep(seconds)
+
+    # what goes on
+
+    def told_to_stop(self):
+        return 'told to stop' if self.stopped or self.watcher and os.getppid() != self.watcher else None
+
+    def stop(self, *_):
+        self.stopped = True
+
+    def open_inputs(self):
+        for path in self.glob('/dev/input/event*'):
+            try:
+                fd = os.open(self.root + path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            self.inputs[fd] = self.read(f'/sys/class/input/{os.path.basename(path)}/device/name') or 'input'
+        self.key()              # what led to this sleep does not count
+
+    def listen(self):
+        """Watch the keys and the modem from now on. Returns whether calls and texts will be noticed."""
+        self.open_inputs()
+        try:
+            import gi
+            gi.require_version('Gio', '2.0')
+            from gi.repository import Gio, GLib
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        except Exception as e:  # not installed, or no bus
+            print('cannot listen to the modem:', e, flush=True)
+            return False
+        self.gio, self.context = Gio, GLib.MainContext.default()
+        for iface, name in (('Voice', 'CallAdded'), ('Messaging', 'Added'), ('CellBroadcast', 'Added')):
+            self.bus.signal_subscribe(MM, f'{MM}.Modem.{iface}', name, None, None, Gio.DBusSignalFlags.NONE, self.event)
+        return True
+
+    def event(self, conn, sender, path, iface, name, args):
+        args = args.unpack()
+        if iface.endswith('.Messaging') and len(args) > 1 and not args[1]:
+            return              # one that was written here
+        self.heard = self.heard or ('call' if name == 'CallAdded' else 'text')
+
+    def message(self):
+        while self.context and self.context.pending():
+            self.context.iteration(False)
+        return self.heard
+
+    def ask(self, path, iface, method, *args):
+        from gi.repository import GLib
+        return self.bus.call_sync(MM, path, iface, method, GLib.Variant(*args) if args else None, None,
+                                  self.gio.DBusCallFlags.NO_AUTO_START, 1000, None).unpack()[0]
+
+    def ringing(self):
+        """A call that came before anybody listened. The answer also comes after all signals until now."""
+        if not self.bus:
+            return False
+        try:
+            objects = self.ask('/' + MM.replace('.', '/'), 'org.freedesktop.DBus.ObjectManager', 'GetManagedObjects')
+            calls = [c for o in objects.values() for c in o.get(MM + '.Modem.Voice', {}).get('Calls', [])]
+            return any(self.ask(c, 'org.freedesktop.DBus.Properties', 'Get', '(ss)', (MM + '.Call', 'State')) in RINGING
+                       for c in calls)
+        except Exception:       # ModemManager does not run, or the call is over
+            return False
+
+    def key(self):
+        """The name of the device if a key was pressed. Touching the screen does not count."""
+        found = None
+        for fd, name in list(self.inputs.items()):
+            while True:
+                try:
+                    data = os.read(fd, 64 * EVENT.size)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    data = b''
+                if not data:    # unplugged
+                    os.close(fd)
+                    del self.inputs[fd]
+                    break
+                for _, _, kind, code, value in EVENT.iter_unpack(data[:len(data) // EVENT.size * EVENT.size]):
+                    if kind == EV_KEY and value == 1 and code not in TOUCH_KEYS:
+                        found = found or name
+        return found
+
+    def cable(self):
+        """What is plugged in or gives power. A battery in a keyboard or mouse does not count."""
+        power = {}
+        for path in self.glob('/sys/class/power_supply/*/online'):
+            d = os.path.dirname(path)
+            value = self.read(path)
+            # A charger can say "not online" with the cable in once the battery is full
+            if value and self.read(d + '/scope') != 'Device' and self.read(d + '/status') != 'Full':
+                power[path] = value != '0'
+        return self.glob('/sys/class/typec/port*-partner'), power
+
+    def battery(self):
+        """The level of the phone's own battery, None if it is not known, and whether it is falling."""
+        for d in self.glob('/sys/class/power_supply/*'):
+            level = self.read(d + '/capacity')
+            if self.read(d + '/type') == 'Battery' and self.read(d + '/scope') != 'Device' and level.isdigit():
+                return int(level), self.read(d + '/status') == 'Discharging'
+        return None, False
+
+    def alarms(self, search=False):
+        """All alarms that wake the phone: {name: (seconds left or None, how often it rang without being read)}"""
+        out = {}
+        for clock in self.glob(RTC + '/rtc*'):
+            due, now = self.read(clock + '/wakealarm'), self.read(clock + '/since_epoch')
+            if due.isdigit() and now.isdigit() and int(due) >= int(now):    # or a left-over that never ended
+                out[clock] = max(int(due) - int(now) - 1, 0), 0
+        if search:
+            self.timers = []
+            for path in glob.iglob(self.root + PROC + '/[0-9]*/fd/*'):
+                try:
+                    if os.readlink(path) == 'anon_inode:[timerfd]':
+                        self.timers.append(path[len(self.root):].replace('/fd/', '/fdinfo/'))
+                except OSError:
+                    pass
+        for path in self.timers:
+            m = TIMER.search(self.read(path))
+            if m:
+                left = int(m[2]) + int(m[3]) / 1e9
+                out[path] = left or None, int(m[1])
+        # The kernel's own list also has those that are not a file
+        for name, left in KERNEL_TIMER.findall(self.read(PROC + '/timer_list')):
+            out['timer ' + name] = int(left) / 1e9, 0
+        return out
+
+    # the kernel's side of sleep
+
+    def can_sleep(self):
+        """Somebody who must not be interrupted may have put another file over this one."""
+        try:
+            s = os.stat(self.root + STATE)
+            return stat.S_ISREG(s.st_mode) and s.st_dev == os.stat(self.root + POWER).st_dev and \
+                'mem' in self.read(STATE).split()
+        except OSError:
+            return False
+
+    def locks(self):
+        return self.read(POWER + '/wake_lock').split()
+
+    def busy_drivers(self):
+        return {self.read(d + '/name') for d in self.glob('/sys/class/wakeup/*')
+                if self.read(d + '/active_time_ms') not in ('', '0')}
+
+    def wakeup_count(self, limit=.2):
+        """The number of wakeup events, '' if the kernel does not count them, None while one goes on.
+
+        The kernel itself would wait for its end without a limit.
+        """
+        def late(*_):
+            raise TimeoutError
+        old = signal.signal(signal.SIGALRM, late)
+        try:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, limit)
+                with open(self.root + POWER + '/wakeup_count') as f:
+                    return f.read().strip()
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+        except OSError as e:
+            return '' if e.errno == errno.ENOENT else None
+        finally:
+            signal.signal(signal.SIGALRM, old)
+
+    def expect_no_event(self, count):
+        """Have the kernel stop the next sleep if there is an event after this count. False if there was one."""
+        return self.write(POWER + '/wakeup_count', count)
+
+    def allow_events(self):
+        self.write(POWER + '/wakeup_count', 0xffffffff)     # a wrong count ends the above
+
+    def enter(self):
+        """Sleep. Returns 0 after waking up, or the error."""
+        if not self.can_sleep():
+            return errno.EPERM
+        try:
+            fd = os.open(self.root + STATE, os.O_WRONLY)
+            try:
+                os.write(fd, b'mem')
+            finally:
+                os.close(fd)
+        except OSError as e:
+            return e.errno or errno.EIO
+        return 0
+
+    def names_wakes(self):
+        """Whether the kernel tells what woke the phone, see PM_DEBUG in the README."""
+        return os.path.exists(self.root + POWER + '/pm_wakeup_irq')
+
+    def wake_irq(self):
+        irq = self.read(POWER + '/pm_wakeup_irq')
+        return self.read(f'/sys/kernel/irq/{irq}/actions') if irq else ''
+
+    # screen, touch and programs
+
+    def panels(self):
+        """The brightness of the phone's own screen, not that of a monitor."""
+        found = self.glob('/sys/class/backlight/*/brightness')
+        return [p for p in found if '.dsi.' in p] or found
+
+    def touchscreens(self):
+        def last(path):         # the lowest 64 bits
+            words = self.read(path).split()
+            return int(words[-1], 16) if words else 0
+        return [d + '/inhibited' for d in self.glob('/sys/class/input/input*')
+                if last(d + '/capabilities/abs') >> ABS_MT_POSITION_X & 1 and last(d + '/properties') >> DIRECT & 1]
+
+    def darken(self):
+        """No light and no touch while nobody uses the phone. The kernel turns both on after each sleep."""
+        todo = [(p, self.read(p), 0) for p in self.panels()] + \
+            [(t, '1', 1) for t in self.touchscreens() if self.read(t) == '0']
+        todo = [t for t in todo if t[1] not in ('', '0')]
+        if not todo:
+            return
+        self.dark.update((path, before) for path, before, _ in todo)
+        # Written down first, for the case that this program is killed
+        try:
+            os.makedirs(os.path.dirname(self.root + SAVED), exist_ok=True)
+            with open(self.root + SAVED + '.new', 'w') as f:
+                f.writelines(f'{path} {value}\n' for path, value in self.dark.items())
+            os.replace(self.root + SAVED + '.new', self.root + SAVED)
+        except OSError as e:
+            print('the screen stays on:', e, flush=True)
+            return
+        for path, _, off in todo:
+            self.write(path, off)
+
+    def restore(self):
+        for line in self.read(SAVED).splitlines():
+            path, _, value = line.rpartition(' ')
+            if path.endswith('/inhibited'):
+                self.write(path, 0)
+            elif self.read(path) == '0':    # or somebody has set a new one
+                self.write(path, value)
+        self.dark.clear()
+        try:
+            os.unlink(self.root + SAVED)
+        except OSError:
+            pass
+
+    def command(self, *args, limit=30):
+        try:
+            return subprocess.run(args, timeout=limit, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def systemd(self):
+        return os.path.isdir(self.root + '/run/systemd/system') and bool(shutil.which('systemctl'))
+
+    def freeze(self):
+        """Without systemd the programs go on, they only see a dark screen."""
+        if self.systemd():
+            self.command('systemctl', 'freeze', SLICE)
+
+    def thaw(self):
+        if self.systemd() and not self.command('systemctl', 'thaw', SLICE):
+            print('systemd did not thaw the programs', flush=True)
+            self.write(f'/sys/fs/cgroup/{SLICE}/cgroup.freeze', 0)
+
+    def hooks(self, when):
+        """What packages have put there for systemd-sleep. elogind has its own."""
+        if not self.systemd():
+            return
+        os.environ['SYSTEMD_SLEEP_ACTION'] = 'suspend'
+        for d in sorted({os.path.realpath(self.root + d) for d in HOOKS}):
+            for path in sorted(glob.glob(d + '/*')):
+                if os.access(path, os.X_OK) and os.path.isfile(path) and not self.command(path, when, 'suspend', limit=10):
+                    print(f'{path} {when} failed', flush=True)
+
+
+def go(phone):
+    """One sleep from the start to the end. Returns the exit code."""
+    if not phone.can_sleep():
+        print('sleep is switched off: /sys/power/state is not the one of the kernel', flush=True)
+        return 1
+    if not phone.names_wakes():
+        print('the kernel does not tell what wakes the phone, some reasons will be missed (PM_DEBUG is off)', flush=True)
+    sleep = Sleep(phone, phone.listen())
+    why = sleep.prepare()
+    if not why:
+        phone.hooks('pre')
+        try:
+            phone.freeze()
+            why = sleep.run()
+        finally:
+            try:
+                phone.restore()
+            finally:
+                phone.thaw()
+            phone.hooks('post')
+    print(f'slept {sleep.slept:.0f} s in {sleep.sleeps} parts, awake because of: {why}', flush=True)
+    return 1 if sleep.failed and sleep.slept < .5 else 0
+
+
+def watch(phone, child):
+    """Wait for the process that sleeps, and clean up if it was killed. Returns the exit code."""
+    def pass_on(*_):
+        try:
+            os.kill(child, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    for s in STOP:
+        signal.signal(s, pass_on)
+    if phone.stopped:           # before the lines above
+        pass_on()
+    status = os.waitpid(child, 0)[1]
+    for s in STOP:
+        signal.signal(s, phone.stop)
+    phone.restore()             # nothing to do if it could end by itself
+    if os.WIFSIGNALED(status):
+        print(f'killed by signal {os.WTERMSIG(status)}, the screen is back', flush=True)
+        return 1
+    return os.WEXITSTATUS(status)
+
+
+def main():
+    phone = Phone()
+    if '--restore' in sys.argv:
+        phone.restore()
+        phone.thaw()
+        return 0
+    for s in STOP:
+        signal.signal(s, phone.stop)
+    phone.restore()             # left from a run that was killed
+    if not phone.systemd():     # which would call --restore after a kill
+        this = os.getpid()
+        child = os.fork()
+        if child:
+            return watch(phone, child)
+        phone.watcher = this
+    return go(phone)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

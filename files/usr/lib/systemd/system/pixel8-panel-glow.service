@@ -1,0 +1,16 @@
+[Unit]
+Description=Take the light of the screen out of the light sensor
+# It waits by itself for what comes late, and ends if a part is missing for good. This is for real errors
+StartLimitIntervalSec=10min
+StartLimitBurst=20
+
+[Service]
+ExecStart=/usr/lib/pixel8/panel-glow
+Restart=on-failure
+RestartSec=5
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

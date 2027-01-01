@@ -1,0 +1,301 @@
+#!/bin/sh
+# Copy the firmware and the factory calibration of this phone from its own Android partitions, which are only read.
+# It runs at each start. The copies are made once. After that it only gives another try to drivers that looked for their
+# firmware too early. Each of the two is marked as done on its own, and only if all of it is there.
+set -u; umask 022
+. "${0%/*}/android"
+W=$R/run/pixel8; D=$R/var/lib/pixel8; mkdir -p "$W" "$D"
+say() { echo "$*" >&2; }
+
+# The kernel looks in /lib/firmware. Where that cannot be written, use a folder of our own and tell the kernel each time
+FW=$R/lib/firmware
+if ! { mkdir -p "$FW" && mkdir -p "$FW/.pixel8" && rmdir "$FW/.pixel8"; } 2>/dev/null; then
+	FW=$D/firmware; mkdir -p "$FW"
+fi
+MODEM=$FW/samsung/s5300
+
+MARK=$D/firmware-2-done		# the first version did not have the files of the modem
+OURS=$D/firmware-files		# checksum, size and name of what was copied here
+CALIBRATED=$D/calibration-done
+FAC=$FW/google/usf/fac_cal; REG=$FW/google/usf/shiba
+# A file with nothing but zeros is no calibration
+filled() { [ -s "$1" ] && [ $(($(tr -d '\000' < "$1" | wc -c))) != 0 ]; }
+have_cal() { filled "$D/speaker.cal" && [ -n "$(ls "$FAC"/*_fac_cal.reg 2>/dev/null)" ]; }
+
+# ---- the partitions ----
+
+WAITED=
+wait_for_them() {	# they may still be on their way
+	[ -z "$WAITED" ] || return 0
+	WAITED=yes; i=0
+	until [ -e "$R/dev/disk/by-partlabel/super" ] && [ -e "$R/dev/disk/by-partlabel/persist" ] || [ $i -ge 20 ]; do
+		sleep 0.5; i=$((i + 1))
+	done
+}
+
+DEV=; MAPPED=
+release() {
+	for m in vendor product persist; do ! mountpoint -q "$W/$m" || umount "$W/$m"; done
+	if [ -n "$MAPPED" ]; then dmsetup remove pixel8-android >/dev/null 2>&1; elif [ -n "$DEV" ]; then losetup -d "$DEV"; fi
+	DEV=; MAPPED=
+}
+trap release EXIT
+trap 'exit 1' HUP INT TERM
+
+# places DEVICE NAME SLOT...: where a logical partition lies in super, a line for each place that a table names. A line
+# is the name, then the first sector and the number of sectors of each piece. Each slot has a table, and there are copies.
+places() {
+	python3 - "$@" <<'P'
+import hashlib, struct, sys
+with open(sys.argv[1], 'rb') as f:
+    d = f.read(4 << 20)
+name, slots = sys.argv[2], sys.argv[3:]
+
+
+def good(at, size, sum_at):
+    b = bytearray(d[at:at + size])
+    have, b[sum_at:sum_at + 32] = bytes(b[sum_at:sum_at + 32]), bytes(32)
+    return len(b) == size and hashlib.sha256(b).digest() == have
+
+
+def table(at):
+    """The partitions in a table of Android's liblp: {name: [(first sector, sectors), ...]}"""
+    magic, _, _, size = struct.unpack_from('<IHHI', d, at)
+    if magic != 0x414C5030 or not 128 <= size <= 4096 or not good(at, size, 12):
+        return {}
+    body, = struct.unpack_from('<I', d, at + 44)
+    if hashlib.sha256(d[at + size:at + size + body]).digest() != d[at + 48:at + 80]:
+        return {}
+    (p, pn, ps), (e, _, es) = (struct.unpack_from('<III', d, at + 80 + 12 * i) for i in (0, 1))
+    out = {}
+    for i in range(pn):
+        o = at + size + p + i * ps
+        first, n = struct.unpack_from('<II', d, o + 40)
+        pieces = [struct.unpack_from('<QIQI', d, at + size + e + (first + k) * es) for k in range(n)]
+        if pieces and all(kind == 0 and source == 0 for _, kind, _, source in pieces):
+            out[d[o:o + 36].split(b'\0')[0].decode()] = [(sector, count) for count, _, sector, _ in pieces]
+    return out
+
+
+for g in (4096, 8192):
+    magic, size = struct.unpack_from('<II', d, g)
+    if magic == 0x616C4467 and 52 <= size <= 4096 and good(g, size, 8):
+        most, count = struct.unpack_from('<II', d, g + 40)
+        break
+else:
+    sys.exit(1)
+seen = []
+for slot in slots:
+    own = ('_a', '_b').index(slot)
+    for i in [own] + [i for i in range(2 * count) if i != own]:
+        try:
+            pieces = table(12288 + i * most).get(name + slot)
+        except (struct.error, UnicodeDecodeError):
+            continue
+        if pieces and (slot, pieces) not in seen:
+            seen.append((slot, pieces))
+            print(name + slot, *(x for piece in pieces for x in piece))
+P
+}
+
+# attach DEVICE FIRST COUNT...: one read-only device of the pieces, sets DEV
+attach() {
+	super=$1; shift
+	if [ $# -eq 2 ]; then
+		# Not every losetup has the long options. Without a limit the file system still knows its own size
+		DEV=$(losetup -f --show -r -o $(($1 * 512)) --sizelimit $(($2 * 512)) "$super" 2>/dev/null) && return 0
+		DEV=$(losetup -f) && losetup -r -o $(($1 * 512)) "$DEV" "$super" && return 0
+		DEV=; return 1
+	fi
+	command -v dmsetup >/dev/null || { say "it lies in several pieces, which needs the program dmsetup (device-mapper)"; return 1; }
+	at=0
+	while [ $# -gt 1 ]; do echo "$at $2 linear $super $1"; at=$((at + $2)); shift 2; done |
+		dmsetup create --readonly pixel8-android >/dev/null || return 1
+	MAPPED=yes; DEV=$R/dev/mapper/pixel8-android
+	[ -e "$DEV" ] || dmsetup mknodes pixel8-android
+}
+
+# logical NAME FILE: mount the logical partition NAME that has FILE. If that fails, UNREAD says that something could not be
+# read, which may work at the next start. Otherwise it is certain that there is none
+logical() {
+	UNREAD=yes
+	from=$(part super) || { say "there is no partition called super"; return 1; }
+	# shellcheck disable=SC2046 # two words
+	places "$from" "$1" $(slots) > "$W/places" || { say "super has no table of Android's partitions"; return 1; }
+	UNREAD=
+	[ -s "$W/places" ] || say "Android's tables have no $1 partition"
+	while read -r name pieces; do
+		# shellcheck disable=SC2086 # a list of numbers
+		if ! attach "$from" $pieces || ! mount_ro "$DEV" "$W/$1"; then UNREAD=yes; say "cannot read $name"
+		elif [ ! -e "$W/$1/$2" ]; then say "$name has no $2"
+		else return 0; fi
+		release
+	done < "$W/places"
+	return 1
+}
+
+# ---- copying ----
+
+# entry FILE NAME: the line in the list of our copies
+entry() { echo "$(cksum < "$1") $2"; }
+# ours FILE: whether it is a copy that was made here, and nobody has changed it
+ours() {
+	case $1 in "$D"/*) return 0 ;; esac
+	[ -e "$OURS" ] && grep -Fxq "$(entry "$1" "$1")" "$OURS"
+}
+# unfinished FROM TO: whether TO is only the beginning of FROM. The first version left that if it was interrupted
+unfinished() {
+	[ -s "$2" ] || return 0
+	n=$(($(wc -c < "$2"))); [ $n -lt $(($(wc -c < "$1"))) ] && head -c $n "$1" | cmp -s - "$2"
+}
+
+# copy FROM TO [MODE]: all of it or nothing, as a driver may just be reading. What a package or the user has brought stays, or
+# files of two versions of Android would be mixed. The kernel would even take ours before a compressed one of a package.
+OTHERS=0
+copy() {
+	[ -f "$1" ] || return 1
+	[ ! -e "$2.xz" ] && [ ! -e "$2.zst" ] || return 0
+	if [ -e "$2" ]; then
+		! cmp -s "$1" "$2" || return 0
+		ours "$2" || unfinished "$1" "$2" || { OTHERS=$((OTHERS + 1)); return 0; }
+	fi
+	mkdir -p "${2%/*}" && install -m "${3:-644}" "$1" "$2.new" && entry "$2.new" "$2" >> "$OURS" && mv -f "$2.new" "$2"
+}
+BAD=0
+lost() { say "${1#"$W"/} is missing or cannot be copied"; BAD=1; }
+put() { copy "$@" || lost "$1"; }
+all() { for f in "$1"/$2; do put "$f" "$3/${f##*/}"; done; }		# FOLDER PATTERN TO
+maybe() { copy "$@" || say "going on without ${1#"$W"/}"; }		# not in every version of Android
+# folder FROM TO: a whole folder, each file as above
+folder() {
+	(cd "$1" 2>/dev/null && find . -type f) > "$W/files"
+	[ -s "$W/files" ] || { lost "$1"; return; }
+	while read -r f; do copy "$1/${f#./}" "$2/${f#./}" || { lost "$1/${f#./}"; return; }; done < "$W/files"
+}
+
+# The firmware of the GPU comes with linux-firmware, mostly compressed. Android's own is only for a system without it. It
+# is a link into /run that leads nowhere as soon as there is a real one: the kernel would take ours first otherwise.
+GPU=arm/mali/arch11.8/mali_csffw.bin; ANDROIDS=$D/mali_csffw.bin; LINK=/run/pixel8/mali_csffw.bin
+gpu_there() {
+	for f in "$R/lib/firmware/$GPU" "$FW/$GPU"; do
+		[ ! -s "$f.xz" ] && [ ! -s "$f.zst" ] && { [ ! -s "$f" ] || [ "$(readlink "$f")" = $LINK ]; } || return 0
+	done
+	return 1
+}
+gpu_link() { mkdir -p "$FW/${GPU%/*}" && install -m644 "$ANDROIDS" "$R$LINK" && ln -sfn $LINK "$FW/$GPU"; }
+
+from_vendor() {
+	V=$W/vendor/firmware
+	if [ -n "$NEED_GPU" ]; then
+		g=; for f in "$V"/mali_csffw.bin "$V"/mali_csffw-r*.bin; do [ ! -s "$f" ] || g=$f; done	# the newest is the last
+		if [ -n "$g" ] && copy "$g" "$ANDROIDS" && gpu_link; then
+			say "the firmware of the GPU is Android's, as the system has none. Better install linux-firmware"
+		else
+			: > "$D/no-gpu-firmware"; say "no firmware for the GPU: install linux-firmware, the part for ARM Mali"
+		fi
+	fi
+	[ ! -e "$MARK" ] || return 0
+
+	# The Wi-Fi files are the same for all models but the American one with mmWave, which has other limits for a busy
+	# channel. The country is set with iw reg set.
+	cal=$V/bcmdhd.cal_ROW
+	! grep -qsw GKWS6 "$R/proc/bootconfig" || [ ! -s "$V/bcmdhd.cal_MMW" ] || cal=$V/bcmdhd.cal_MMW
+	N=$FW/brcm/brcmfmac4398d0-pcie
+	put "$V/fw_bcmdhd.bin_4398_d0" "$N.bin"; put "$cal" "$N.txt"; put "$V/bcmdhd_clm.blob_4398_d0" "$N.clm_blob"
+	maybe "$V/bcmdhd_txcap.blob_4398_d0" "$N.txcap_blob"
+	put "$V/brcm/BCM.hcd" "$FW/brcm/BCM.hcd"
+	C=$FW/cirrus/cs35l41-dsp1-spk-prot
+	put "$V/cs35l41-dsp1-spk-prot.wmfw" "$C-shiba.wmfw"; put "$V/cs35l41-dsp1-spk-prot.bin" "$C-shiba.bin"
+	put "$V/R-cs35l41-dsp1-spk-prot.bin" "$C-shiba-r.bin"
+	all "$V" "cs40l26*" "$FW"
+	put "$V/aoc.bin" "$FW/google/zuma/aoc.bin"
+	maybe "$V/mfc_fw.bin" "$FW/google/zuma/mfc_fw.bin"
+	for f in edgetpu-rio.fw gxp-callisto.fw; do maybe "$V/google/$f" "$FW/google/$f"; done	# the AI chip and the DSP
+
+	# What the modem and ModemManager have to know about bands and networks
+	folder "$V/uecapconfig" "$MODEM/uecapconfig"
+	folder "$V/carrierconfig" "$MODEM/carrierconfig"
+
+	# The sensors start with the last file that the kernel asks for, append/power.reg, so that one comes last
+	S=$W/vendor/etc/sensors/registry
+	all "$S" "*.reg" "$REG"
+	for f in "$S"/append/*.reg; do [ "${f##*/}" = power.reg ] || maybe "$f" "$REG/append/${f##*/}"; done
+	put "$S/append/power.reg" "$REG/append/power.reg"
+	[ $OTHERS = 0 ] || say "files that were there already and are not like Android's, they stay: $OTHERS"
+	sync
+	[ $BAD != 0 ] || : > "$MARK"
+}
+
+# Calls over LTE need a database, made of Android's settings for each network, which are in the product partition
+IMS=$MODEM/carrierconfig/ims.db
+ims() {
+	if ! command -v carrier-settings-tool >/dev/null; then
+		say "no calls over LTE: ims.db is missing, and carrier-settings-tool of exynos-modem that makes it. See the README"
+		return
+	fi
+	[ ! -e "$D/ims-failed" ] || return 0
+	wait_for_them
+	if logical product etc/CarrierSettings && carrier-settings-tool build-db "$W/product/etc/CarrierSettings" \
+			"$R/usr/share/pixel8/aosp-carrier-defaults.txt" "$W/ims.db" >/dev/null && [ -s "$W/ims.db" ]; then
+		copy "$W/ims.db" "$IMS" && say "ims.db is made" || say "ims.db cannot be written, the next start tries again"
+	elif [ -n "$UNREAD" ]; then
+		say "no calls over LTE: ims.db is missing, the next start tries again"
+	else
+		: > "$D/ims-failed"; say "no calls over LTE: ims.db cannot be made. Remove /var/lib/pixel8/ims-failed to try again"
+	fi
+	release
+}
+
+# ---- the work ----
+
+NEED_GPU=
+if ! gpu_there; then
+	if [ -s "$ANDROIDS" ]; then gpu_link
+	elif [ ! -e "$D/no-gpu-firmware" ]; then NEED_GPU=yes; fi	# if Android has none, do not look each time
+fi
+[ -e "$CALIBRATED" ] || ! have_cal || : > "$CALIBRATED"
+if [ ! -e "$MARK" ] || [ ! -e "$CALIBRATED" ] || [ -n "$NEED_GPU" ]; then
+	wait_for_them
+
+	# The calibration first: the sensors start as soon as they have their firmware, and do not look for this again
+	if [ ! -e "$CALIBRATED" ]; then
+		if p=$(part persist) && mount_ro "$p" "$W/persist"; then
+			for f in "$W"/persist/sensors/registry/*_fac_cal.reg; do maybe "$f" "$FAC/${f##*/}"; done
+			maybe "$W/persist/audio/speaker.cal" "$D/speaker.cal" 600
+			release
+		else
+			say "cannot read the persist partition"
+		fi
+		! have_cal || { sync; : > "$CALIBRATED"; }
+		filled "$D/speaker.cal" || say "no speaker calibration found, the speakers stay quiet"
+	fi
+	if [ ! -e "$MARK" ] || [ -n "$NEED_GPU" ]; then
+		! logical vendor firmware || from_vendor
+		release
+	fi
+	[ -e "$MARK" ] && say "the firmware is in place" || say "the firmware is not complete, the next start tries again"
+	[ -e "$CALIBRATED" ] || say "the calibration is not complete, the next start tries again"
+fi
+[ ! -d "$MODEM/carrierconfig" ] || [ -s "$IMS" ] || ims
+[ "$FW" = "$R/lib/firmware" ] || kernel_looks_in "${FW#"$R"}"
+
+# Drivers that looked for their firmware before it was here, because it was just copied, or because they started from an
+# initramfs without it. One that failed is not started again by itself. Those that are not loaded yet will find it
+B=$R/sys/bus
+for d in "$B"/pci/devices/*; do
+	[ ! -e "$d/driver" ] && [ "$(cat "$d/vendor" "$d/device" | tr -d '\n')" = 0x14e40x4444 ] || continue
+	[ ! -e "$B/pci/drivers/brcmfmac" ] || echo "${d##*/}" > "$B/pci/drivers/brcmfmac/bind"
+done 2>/dev/null
+for d in "$B"/platform/devices/*.aoc "$B"/platform/devices/*.gpu; do
+	[ -e "$d" ] && [ ! -e "$d/driver" ] || continue
+	echo "${d##*/}" > "$B/platform/drivers_probe"
+done 2>/dev/null
+# The driver of the vibration stays without its firmware, but does nothing. It loads it on the side and must not be
+# disturbed by that, so only if it has said that it found none
+for d in "$B"/i2c/drivers/cs40l26/*-*; do
+	[ -e "$d" ] && [ -s "$FW/cs40l26.wmfw" ] && [ ! -e "$d/cs40l26-vibra" ] || continue
+	dmesg | grep -q "${d##*/}: No firmware file found" || continue
+	echo "${d##*/}" > "$B/i2c/drivers/cs40l26/unbind" && echo "${d##*/}" > "$B/i2c/drivers/cs40l26/bind"
+done 2>/dev/null
+
+[ -e "$MARK" ]

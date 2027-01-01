@@ -1,0 +1,10 @@
+[Unit]
+Description=See that the modem stays up with the settings that it saved
+# pixel8-modem starts this, it does not have to be enabled. The file is there if the modem has settings of its own
+After=pixel8-modem.service
+PartOf=pixel8-modem.service
+ConditionPathExists=/var/lib/pixel8/modem-trial
+
+[Service]
+# It waits 90 seconds and looks once. If it is stopped before that, it looks at once
+ExecStart=/usr/lib/pixel8/modem-setup --check

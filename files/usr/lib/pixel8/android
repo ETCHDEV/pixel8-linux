@@ -1,0 +1,56 @@
+# Shared by firmware-setup and modem-setup: Android's partitions, which are only read, and where the kernel looks for
+# firmware. For any POSIX shell. PIXEL8_ROOT is the pretend phone of the tests.
+R=${PIXEL8_ROOT:-}
+FW_PATH=$R/sys/module/firmware_class/parameters/path
+
+# The slot that runs comes first
+slots() {
+	slot=$(sed -n 's/^androidboot.slot_suffix = "\(.*\)"$/\1/p' "$R/proc/bootconfig" 2>/dev/null | head -n 1)
+	[ -n "$slot" ] || slot=$(tr ' ' '\n' 2>/dev/null < "$R/proc/cmdline" | sed -n 's/^androidboot.slot_suffix=//p' | head -n 1)
+	case $slot in _b) echo "_b _a" ;; *) echo "_a _b" ;; esac
+}
+
+# The device of a partition, which cannot be written after this
+part() {
+	[ -e "$R/dev/disk/by-partlabel/$1" ] || return 1
+	dev=$(readlink -f "$R/dev/disk/by-partlabel/$1") || return 1
+	blockdev --setro "$dev" 2>/dev/null
+	echo "$dev"
+}
+
+# mount_ro DEVICE FOLDER: no journal is replayed, or a file system could be written in spite of "ro"
+mount_ro() {
+	mkdir -p "$2"
+	# With SELinux the files of Android have labels that nothing here may read. A kernel without it refuses the option
+	for label in ,context=system_u:object_r:mnt_t:s0 ""; do
+		[ -z "$label" ] || [ -e "$R/sys/fs/selinux/enforce" ] || continue
+		for how in ext4:ro,noload f2fs:ro,norecovery erofs:ro; do
+			mount -t "${how%%:*}" -o "${how#*:},nodev,nosuid$label" "$1" "$2" 2>/dev/null && return 0
+		done
+	done
+	return 1
+}
+
+# links FROM TO: a link in TO for each thing in FROM that TO does not have. Fails if TO cannot be written
+links() {
+	for entry in "$1"/*; do
+		to=$2/${entry##*/}
+		[ -e "$entry" ] || continue
+		if [ -d "$entry" ] && [ -d "$to" ] && [ ! -L "$to" ]; then
+			(links "$entry" "$to") || return 1
+		elif [ ! -e "$to" ]; then
+			ln -sfn "$entry" "$to" 2>/dev/null || return 1
+		fi
+	done
+}
+
+# The kernel can look into one more folder than /lib/firmware, and all drivers share it. If somebody else uses it, like
+# postmarketOS and NixOS do, both have to be found, also later: drivers read their files again after a crash.
+kernel_looks_in() {
+	old=$(cat "$FW_PATH" 2>/dev/null)
+	if [ -n "$old" ] && [ "$old" != "$1" ] && [ -d "$R$old" ]; then
+		links "$R$1" "$R$old" && return 0
+		links "$R$old" "$R$1"
+	fi
+	printf %s "$1" > "$FW_PATH"
+}

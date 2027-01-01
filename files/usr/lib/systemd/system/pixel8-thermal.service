@@ -1,0 +1,22 @@
+[Unit]
+Description=Keep the case of the phone comfortable
+# It waits by itself for what comes late, and ends if a part is missing for good. This is for real errors
+StartLimitIntervalSec=10min
+StartLimitBurst=20
+
+[Service]
+ExecStart=/usr/lib/pixel8/thermal
+ExecStopPost=/usr/lib/pixel8/charge-slow
+Restart=on-failure
+RestartSec=5
+# The script reports each round, at most 10 s apart. If it hangs, kill it, so that charge-slow runs and it starts again
+WatchdogSec=60
+WatchdogSignal=SIGKILL
+# For every stop: after this time it is killed. If even that does not work, charge-slow runs after the same time again
+TimeoutStopSec=10
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

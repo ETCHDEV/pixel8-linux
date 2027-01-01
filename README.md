@@ -1,76 +1,82 @@
-# Waydroid on phones with a Mali GPU and a mainline kernel
+# Linux on the Google Pixel 8
 
-One command that makes Android in [Waydroid](https://waydro.id) usable on the Google Pixel 8 with a mainline kernel. It should also help other devices whose Mali GPU uses the `panthor` driver, but only the Pixel 8 was tested.
+One command that sets up what the kernel and the distribution cannot do by themselves on a Pixel 8: firmware and calibration from the phone's own Android partitions, calls and mobile data, the cameras, protected speakers, charging by temperature, and a sleep that still lets calls through.
 
-| | Waydroid alone | with this |
+The phone needs a kernel that knows it. That is [ETCHDEV/kernel-mainline](https://github.com/ETCHDEV/kernel-mainline), and everything that belongs into a kernel is there, not here.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ETCHDEV/pixel8-linux/main/install.sh | sudo sh
+```
+
+Run it on the phone, then restart. It fetches this repository, installs missing packages and builds the programs for the modem and the cameras from source. That takes about six minutes, and the phone gets warm. You can read [`install.sh`](install.sh) first, it is short.
+
+| Part | What works with it | Why it is not in the kernel or the distribution |
 |---|---|---|
-| Graphics | Android does not start, the image does not know the GPU | drawn by the GPU, OpenGL ES 3.1 and Vulkan |
-| Storage, Files app | hangs, the internal storage is not mounted | works |
-| Video and sound | no media plays | works, decoded by the CPU |
-| Recording a video | the app crashes | works |
-| Cameras, Google Tensor phones only | none | photos, video, autofocus, zoom |
+| `files` | sound, speakers, microphones, vibration, sensors, Wi-Fi and Bluetooth with the phone's own data | the firmware belongs to Google and the calibration to each phone, so nobody may ship them |
+| | speakers as loud as in Android, with protection | the level depends on the calibration of each phone |
+| | charging and speed by the temperature of the case | the numbers are Android's for this phone |
+| | sleep by itself, and the screen on for a call | the modem wakes the phone often, and GNOME's power service gets stuck after that |
+| | automatic brightness that leaves out the light of the screen | the sensor sits below the screen |
+| `modem` | calls with and without VoLTE, texts, mobile data | the plugin for this modem is not in the official ModemManager yet |
+| `camera` | all three cameras with autofocus, in apps that use PipeWire | the official libcamera does not know these camera blocks yet |
+| `waydroid` | Android apps with the graphics chip, storage, video, cameras | see [`waydroid`](waydroid), not part of the one command |
 
-## Use
-You need a kernel with binder. Linux 7.4 and newer only have the Rust driver, so it needs `CONFIG_RUST` and `CONFIG_ANDROID_BINDER_IPC_RUST`. For the Pixel 8 the kernel is in [ETCHDEV/kernel-mainline](https://github.com/ETCHDEV/kernel-mainline).
-
+Only some parts, or something else:
 ```sh
-sudo dnf install waydroid        # or the package of your distribution
-curl -LO https://github.com/ETCHDEV/waydroid-mali/releases/download/v2/waydroid-setup
-chmod +x waydroid-setup
-./waydroid-setup
+curl -fsSL https://raw.githubusercontent.com/ETCHDEV/pixel8-linux/main/install.sh | sudo sh -s -- files modem
+```
+`waydroid` adds the script for Android apps. Later the same is there without the internet:
+```sh
+sudo /opt/pixel8/bin/pixel8-setup check     # what is there and what is missing
+sudo /opt/pixel8/bin/pixel8-setup undo      # out again, and the files from before are back
 ```
 
-If Waydroid has no Android yet, it offers to download it (about 1 GB). Then open Waydroid.
+## What it does to the system
+- What is built goes to `/opt/pixel8`. No program of the distribution is replaced, so updates do not break it, and nothing here breaks updates. After an update of PipeWire run `camera` again
+- The other files go below `/usr`, the lists are in `/var/lib/pixel8/setup`
+- `undo` leaves the firmware and the calibration, which the kernel needs, the settings that the modem saved in `/var/lib/exynos-modem`, and the packages
+- Android's partitions are only read. The modem's identity stays in memory and is never shown
+- The sleep by itself comes from systemd, 10 minutes after the screen went dark. So the setting of GNOME and Phosh for it is off, and has to stay off. For another time put `IdleActionSec=` into a file in `/etc/systemd/logind.conf.d`
 
-- Run it again after `waydroid upgrade`
-- `./waydroid-setup --undo` takes everything out again. Your apps and files in Android stay
-- It only changes Waydroid's settings and its overlay folder, not the Android image
+## What you need
+- A Pixel 8 with the kernel above and with Android still on one of its slots, for the firmware. The Pixel 8 Pro and 8a stop with a message: their speakers and their heat need other numbers, which nobody has tried
+- systemd. On a distribution with `dnf` the packages come by themselves, on others the script says what is needed
+- Mesa 26.3 or newer for the graphics
+- SELinux that reports and does not block (`enforcing=0`). Nobody has tried it with SELinux that blocks, as Fedora has it. The script says so if it finds that
+- A kernel of your own needs `FW_LOADER_COMPRESS_XZ`, `FW_LOADER_COMPRESS_ZSTD`, `BLK_DEV_DM`, `PM_WAKELOCKS`, `PM_DEBUG`, `DEBUG_FS` and `RTC_CLASS`. Without `PM_DEBUG` some wake-ups that matter are slept over
 
-## What it fixes
-1. **Storage and media.** The `arm64_only` image names the service `android.hardware.media.omx` in `etc/vintf/manifest.xml`, but does not have it. Android's MediaProvider waits for it for ever, so the storage is never mounted. The script takes the name out of the list
-2. **Graphics.** The image has Mesa 26.0. The Mali-G715 of the Pixel 8 needs 26.3. The script adds Mesa 26.3.2, built for Android 13
-3. **Mesa in Android's media service.** Mesa sets a scheduling policy that the sandbox of the service does not allow, and Android ends the process. The patch in `patches/` leaves that call out on Android
+Tested on one Pixel 8 with Fedora 45 and Phosh.
 
-4. **Photos of apps.** Waydroid maps a photo as one row of pixels, and pictures with their width as the stride. The Mali driver refuses that for photos over 4 KB and for widths that 64 does not divide. The second patch of Mesa takes any shape, as only the CPU reads these
-5. **Recording videos.** Without the service of number 1 Android's media code crashes. A setting makes it use its own code instead
-6. **Cameras.** Waydroid only hands `/dev/video*` to Android, and the image has no camera service. The script adds the other device files and a camera service made for this, see `camera/`
+## Not in here
+- **Fingerprint:** it writes to the secure storage of the phone for good, which is nothing for a script that runs by itself
+- **GPS:** the kernel has the driver, but a position needs closed programs of Broadcom
+- **eSIM:** not tried
 
-## Cameras
-`camera/provider` is Android's camera service (`ICameraProvider`) on top of [libcamera](https://libcamera.org). It takes one stream of the camera and makes from it what each app wants. libcamera only runs while an app has a camera open, and nothing runs outside of Android.
-
-It is only installed on phones with a Google Tensor chip whose kernel and libcamera support the cameras. This is the [libcamera of Trijal08](https://github.com/Trijal08/libcamera) with a small patch. Tested on one Pixel 8:
-- all three cameras: preview, photos up to 4000x3000, video in 1080p with 30 pictures per second, zoom, exposure compensation, autofocus, up to three streams at once
-- a camera that Linux uses is busy for Android, and the other way round
-
-Missing: flash, focus on the point that was tapped, more than 30 pictures per second, raw photos. Macro mode is offered, how close it gets was not measured. Browsers and apps that use the old camera interface were not tried. The colours are not calibrated for these sensors.
-
-## What does not work
-- **Battery level:** Android always shows 85 %
-- 32 bit apps, on phones whose CPU can run them, keep the old Mesa. Not tested
-- The Vulkan driver is not finished for this GPU and is switched on anyway. If apps have trouble, remove the line `debug.mesa.pan.i.want.a.broken.vulkan.driver` from `/var/lib/waydroid/waydroid.cfg` and run `waydroid upgrade -o`
-
-Tested on one Pixel 8 with Fedora 45, Linux 7.4, Waydroid 1.6.3 and the image lineage-20.0-20260927 `arm64_only`: the interface with OpenGL and Vulkan, scrolling (544 frames, 0.4 % late, against 189 and 63 % with the CPU), the Files app, a video with sound, 40 seconds of memory shortage, the camera app and recording from each camera. No games were tested.
-
-## Build Mesa yourself
+## If something does not work
 ```sh
-ANDROID_NDK=/path/to/android-ndk-r30 ./build.sh
+curl -fsSL https://raw.githubusercontent.com/ETCHDEV/pixel8-linux/main/install.sh | sudo sh -s -- check
+journalctl -b -u pixel8-firmware -u pixel8-modem -u pixel8-speaker -u pixel8-thermal
 ```
-It downloads Mesa, applies the patch and packs the files. The script `waydroid-setup` only takes the file whose checksum it knows, so change `SHA256=` in it for your own build.
+Logs of the modem can have your phone number in them, so look before you share them.
 
-## Build the camera service yourself
-Put these into one folder `W`:
-| Folder | What |
-|---|---|
-| `libcamera` | Trijal08/libcamera at commit `e70da9c0b78c569f5d080d35b9f9d9fe24c7a233`, with `camera/patches/0001-libcamera-for-android.patch` |
-| `src/libexif`, `src/libjpeg-turbo`, `src/libyaml`, `src/libyuv` | libexif 0.6.26, libjpeg-turbo 3.1.4.1, libyaml 0.2.5, libyuv at `6067afde563c3946eebd94f146b3824ab7a97a9c` |
-| `aidl-src` | from `platform/hardware/interfaces` of `android-13.0.0_r1`: `camera/{provider,device,common,metadata}/aidl`, `common/aidl`, `common/fmq/aidl`, `graphics/common/aidl` |
-| `ndkcpp/android` | from `platform/frameworks/native/libs/binder/ndk` of the same tag: the headers of `include_cpp/android` and `include_platform/android` |
-
+**The modem crashes again and again:** it saves settings of its own and starts with them. If a start with them fails, Android's are used from then on. If it crashes later than that, do it by hand and restart:
 ```sh
-export W=/path/to/W ANDROID_NDK=/path/to/android-ndk-r30 AIDL=/path/to/build-tools/33.0.2/aidl
-for i in camera/[1-4]-*.sh; do $i; done
+sudo touch /var/lib/pixel8/modem-android-settings      # remove it to go back to the modem's own
 ```
-`camera/tests` has the programs that were used for testing. Here too the checksum in `waydroid-setup` has to match.
+
+**No calls over LTE:** the settings for that (`ims.db`) are made at the start from Android's `product` partition. If that is gone, take `product/etc/CarrierSettings` from Google's image for this phone:
+```sh
+sudo /opt/pixel8/bin/carrier-settings-tool build-db CarrierSettings /usr/share/pixel8/aosp-carrier-defaults.txt /lib/firmware/samsung/s5300/carrierconfig/ims.db
+```
+
+
+`tests/run.sh` tests all this with a pretend phone, on any computer with Python.
+
+## Where things come from
+- [Trijal08](https://github.com/Trijal08): the kernel for the Tensor phones, [exynos-modem](https://github.com/Trijal08/exynos-modem), the [ModemManager](https://github.com/Trijal08/ModemManager) with this modem, [libcamera](https://github.com/Trijal08/libcamera). The setup builds the first two from [ETCHDEV/exynos-modem](https://github.com/ETCHDEV/exynos-modem) and [ETCHDEV/ModemManager](https://github.com/ETCHDEV/ModemManager), which add some fixes, and libcamera with [`camera/pixel8.patch`](camera/pixel8.patch). The rules for the modem and the settings of the carriers come from [pmaports](https://github.com/Trijal08/pmaports)
+- The numbers for heat, charging, speakers and light are those of Android for the Pixel 8
+
+Made with AI assistance (Claude Opus 5.6) and tested on a Pixel 8.
 
 ## License
-The scripts and the patches of Mesa are under the MIT license, see `LICENSE`. The camera service in `camera/provider` is under Apache-2.0. The patch of libcamera is under the license of the files it changes, mostly LGPL-2.1-or-later, and the camera package contains libcamera (LGPL-2.1-or-later), libexif (LGPL-2.1-or-later), libjpeg-turbo, libyaml and libyuv (BSD and MIT like). Mesa is under the MIT license and others, see its [license page](https://docs.mesa3d.org/license.html). The built libraries also contain parts of LLVM's libc++ (Apache-2.0 with LLVM exceptions).
+GPL-3.0-or-later, except for `waydroid`, which has its own, see [`waydroid/README.md`](waydroid/README.md). `aosp-carrier-defaults.txt` has the default values of Android's CarrierConfigManager (Apache-2.0). The programs that are built, and `camera/pixel8.patch`, have the licenses of their projects: GPL-2.0-or-later for the modem, LGPL-2.1-or-later and CC0-1.0 for libcamera.

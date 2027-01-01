@@ -1,0 +1,137 @@
+diff --git a/src/ipa/exynos-becore/algorithms/af.cpp b/src/ipa/exynos-becore/algorithms/af.cpp
+index 90865bd..b895fcc 100644
+--- a/src/ipa/exynos-becore/algorithms/af.cpp
++++ b/src/ipa/exynos-becore/algorithms/af.cpp
+@@ -385,8 +385,12 @@ void Af::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 	}
+ 
+ 	if (!(stats->stats_type & EXYNOS_ISPFE_STATS_PDAF)) {
++		/* The sensor sends no phase at all, so go by contrast alone */
+ 		LOG(ExynosBECoreAf, Debug)
+ 			<< "No phase-detect grid in " << utils::hex(stats->stats_type);
++		if (state.af.state != controls::AfStateScanning)
++			startScan(context);
++		failScan(context, stats);
+ 		return;
+ 	}
+ 
+diff --git a/src/ipa/exynos-becore/data/s5kgnk.yaml b/src/ipa/exynos-becore/data/imx386.yaml
+similarity index 99%
+copy from src/ipa/exynos-becore/data/s5kgnk.yaml
+copy to src/ipa/exynos-becore/data/imx386.yaml
+index b853b36..b078bc6 100644
+--- a/src/ipa/exynos-becore/data/s5kgnk.yaml
++++ b/src/ipa/exynos-becore/data/imx386.yaml
+@@ -1,12 +1,8 @@
+ # SPDX-License-Identifier: CC0-1.0
+ #
+-# BE-core tuning for the Samsung S5KGNK, BORROWED from Steffen Deusch's
+-# Samsung S5KGN8 (s5kgn8.yaml) until the S5KGNK is calibrated: the
+-# auto-exposure, white balance, colour, demosaic, sharpening, noise and tone
+-# settings of a close relative, so the camera is usable.  Left out: lens
+-# shading, whose tables describe the other module's optics, and the
+-# phase-detect autofocus, which needs a phase-detect stream this sensor's
+-# link does not carry yet.  The colours are the S5KGN8's, not this sensor's.
++# BE-core tuning for the Sony IMX386, the rear ultrawide camera of the Pixel 8,
++# borrowed from s5kgnk.yaml until this sensor is calibrated. The colours are
++# not those of this sensor.
+ #
+ %YAML 1.1
+ ---
+@@ -4553,5 +4549,3 @@ algorithms:
+         16384
+       ]
+   - Af:
+-      slope: 0.00150
+-      invertPhase: true
+diff --git a/src/ipa/exynos-becore/data/meson.build b/src/ipa/exynos-becore/data/meson.build
+index 5ba3da6..8f9c088 100644
+--- a/src/ipa/exynos-becore/data/meson.build
++++ b/src/ipa/exynos-becore/data/meson.build
+@@ -1,10 +1,12 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ conf_files = files([
++    'imx386.yaml',
+     'imx712.yaml',
+     'imx712_front.yaml',
+     'imx858.yaml',
+     'imx858_front.yaml',
++    's5k3j1.yaml',
+     's5kgn8.yaml',
+     's5kgnk.yaml',
+     'uncalibrated.yaml',
+diff --git a/src/ipa/exynos-becore/data/s5kgnk.yaml b/src/ipa/exynos-becore/data/s5k3j1.yaml
+similarity index 99%
+copy from src/ipa/exynos-becore/data/s5kgnk.yaml
+copy to src/ipa/exynos-becore/data/s5k3j1.yaml
+index b853b36..19bf240 100644
+--- a/src/ipa/exynos-becore/data/s5kgnk.yaml
++++ b/src/ipa/exynos-becore/data/s5k3j1.yaml
+@@ -1,12 +1,8 @@
+ # SPDX-License-Identifier: CC0-1.0
+ #
+-# BE-core tuning for the Samsung S5KGNK, BORROWED from Steffen Deusch's
+-# Samsung S5KGN8 (s5kgn8.yaml) until the S5KGNK is calibrated: the
+-# auto-exposure, white balance, colour, demosaic, sharpening, noise and tone
+-# settings of a close relative, so the camera is usable.  Left out: lens
+-# shading, whose tables describe the other module's optics, and the
+-# phase-detect autofocus, which needs a phase-detect stream this sensor's
+-# link does not carry yet.  The colours are the S5KGN8's, not this sensor's.
++# BE-core tuning for the Samsung S5K3J1, the front camera of the Pixel 8,
++# borrowed from s5kgnk.yaml until this sensor is calibrated. The colours are
++# not those of this sensor.
+ #
+ %YAML 1.1
+ ---
+@@ -4552,6 +4548,3 @@ algorithms:
+         14376, 14645, 14908, 15166, 15419, 15667, 15910, 16149,
+         16384
+       ]
+-  - Af:
+-      slope: 0.00150
+-      invertPhase: true
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 113b608..c24d86f 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -628,6 +628,19 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx355", CameraSensorHelperImx355)
+ 
++class CameraSensorHelperImx386 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx386()
++	{
++		/* 64 at 10 bits. */
++		blackLevel_ = 4096;
++		/* gain = 512 / (512 - code) */
++		gain_ = AnalogueGainLinear{ 0, 512, -1, 512 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx386", CameraSensorHelperImx386)
++
+ class CameraSensorHelperImx415 : public CameraSensorHelper
+ {
+ public:
+@@ -832,6 +845,19 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov5640", CameraSensorHelperOv5640)
+ 
++class CameraSensorHelperS5k3j1 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5k3j1()
++	{
++		/* 64 at 10 bits. */
++		blackLevel_ = 4096;
++		/* gain = code / 32 */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5k3j1", CameraSensorHelperS5k3j1)
++
+ class CameraSensorHelperS5kgnk : public CameraSensorHelper
+ {
+ public:

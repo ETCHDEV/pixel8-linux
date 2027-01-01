@@ -1,0 +1,251 @@
+#!/bin/sh
+# Everything a Linux distribution on the Google Pixel 8 needs next to the kernel. Run it on the phone:
+#
+#   curl -fsSL https://raw.githubusercontent.com/ETCHDEV/pixel8-linux/main/install.sh | sudo sh
+#
+#   install.sh                 all three parts: files, modem, camera
+#   install.sh files           firmware, speakers, heat and charging, sleep, sensors, sound settings
+#   install.sh modem           calls, texts and mobile data. Builds ModemManager and the programs next to it
+#   install.sh camera          the three cameras. Builds libcamera and the plugin of PipeWire
+#   install.sh waydroid        Android apps with the graphics chip and the cameras, see waydroid/README.md
+#   install.sh check           what is there and what is missing. Changes nothing
+#   install.sh undo            take the files and programs out again and bring back what was there before
+#
+# Through the pipe the words go to the end: curl ... | sudo sh -s -- files modem
+# Later the same is there as /opt/pixel8/bin/pixel8-setup. Running it again brings the parts up to date.
+# What is built goes to /opt/pixel8, no program of the distribution is replaced.
+set -eu
+umask 022
+
+REPO=ETCHDEV/pixel8-linux
+REF=${PIXEL8_REF:-main}
+R=${PIXEL8_ROOT:-}	# the pretend phone of the tests
+STATE=$R/var/lib/pixel8/setup
+OPT=/opt/pixel8
+
+say() { echo "pixel8: $*"; }
+stop() { echo "pixel8: $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ---- the phone ----
+
+is() { tr '\0' '\n' 2>/dev/null < /proc/device-tree/compatible | grep -qx "$1"; }
+
+the_phone() {
+	[ "$(id -u)" = 0 ] || stop "please run this as root, with sudo"
+	if ! is google,shiba; then
+		! is google,gs301 || stop "only the Pixel 8 is supported. The Pixel 8 Pro and 8a need other numbers for the speakers and the heat"
+		stop "this is not a Pixel 8 with a mainline kernel"
+	fi
+	have systemctl || stop "this needs systemd"
+	[ ! -e /run/ostree-booted ] || stop "the system cannot be written here (ostree)"
+	[ "$(getenforce 2>/dev/null)" != Enforcing ] || say "note: SELinux blocks here. This was only tested with SELinux that reports and does not block"
+}
+
+# ---- programs of the distribution ----
+
+# need PACKAGE...: install what is missing. The names are those of Fedora
+need() {
+	have dnf || { say "no dnf here, so please install these yourself (names as in Fedora): $*"; return 0; }
+	missing=
+	for p in "$@"; do rpm -q "$p" >/dev/null 2>&1 || missing="$missing $p"; done
+	[ -n "$missing" ] || return 0
+	say "installing$missing"
+	# shellcheck disable=SC2086 # one word for each package
+	dnf -y -q install $missing || stop "these packages could not be installed"
+}
+
+# ---- files ----
+
+# In $STATE: PART.files has the files that were put there, before/ has those of others from the same places. An interrupted
+# run must do no harm: first the copies of the others, then the list, then the files
+
+# put FOLDER PART: the files of FOLDER into the system
+put() {
+	mkdir -p "$STATE/before"
+	list=$STATE/$2.files
+	touch "$list"
+	(cd "$1" && find . -type f ! -name .DS_Store | sed 's/^\.//' | sort) > "$STATE/new"
+	while read -r f; do
+		if [ -e "$R$f" ] && [ ! -e "$STATE/before$f" ] && ! cat "$STATE"/*.files | grep -qxF "$f"; then
+			mkdir -p "$STATE/before${f%/*}"
+			cp -a "$R$f" "$STATE/before$f.part"
+			mv "$STATE/before$f.part" "$STATE/before$f"
+		fi
+	done < "$STATE/new"
+	sort -u "$list" "$STATE/new" > "$STATE/both"
+	mv "$STATE/both" "$list"
+	while read -r f; do
+		mode=644
+		[ "$(head -c 2 "$1$f")" != '#!' ] || mode=755
+		mkdir -p "$R${f%/*}"
+		install -m $mode "$1$f" "$R$f"
+	done < "$STATE/new"
+	# What an older version had put there
+	comm -23 "$list" "$STATE/new" > "$STATE/old"
+	while read -r f; do take "$f"; done < "$STATE/old"
+	mv "$STATE/new" "$list"
+	forget "$STATE/old"
+	! have restorecon || xargs restorecon < "$list" 2>/dev/null || true
+}
+
+# take FILE: bring back the one from before, or remove it. Only files below /usr were ever put anywhere
+take() {
+	case $1 in */../* | */..) return 0 ;; /usr/?*) ;; *) return 0 ;; esac
+	if [ -e "$STATE/before$1" ]; then
+		cp -a "$STATE/before$1" "$R$1.part"
+		mv -f "$R$1.part" "$R$1"
+	else
+		rm -f "$R/usr/${1#/usr/}"
+	fi
+}
+
+# forget LIST: the copies of the files in it are not needed any more, nor the list
+forget() {
+	while read -r f; do rm -f "$STATE/before/usr/${f#/usr/}"; done < "$1"
+	rm -f "$1"
+}
+
+reload() {
+	systemctl daemon-reload
+	udevadm control --reload
+	! have glib-compile-schemas || [ ! -d /usr/share/glib-2.0/schemas ] || glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null || true
+}
+
+# ---- the parts ----
+
+files() {
+	need python3 python3-gobject alsa-utils pipewire-utils wireplumber pulseaudio-utils iio-sensor-proxy device-mapper kmod linux-firmware
+	put "$HERE/files" files
+	reload
+	systemctl -q enable pixel8-firmware pixel8-thermal pixel8-panel-glow
+	systemctl -q --global enable pixel8-speaker-rotate
+	say "files: done"
+}
+
+modem() {
+	[ -s "$STATE/files.files" ] || files	# the modem gets its firmware from there
+	[ -e "$STATE/modemmanager" ] || { mkdir -p "$STATE"; systemctl is-enabled ModemManager > "$STATE/modemmanager" 2>/dev/null || true; }
+	need ModemManager NetworkManager-wwan python3-gobject iproute gcc meson ninja-build cargo rust gettext pkgconf-pkg-config \
+		glib2-devel libgudev-devel polkit-devel systemd-devel dbus-devel sqlite-devel
+	"$HERE/modem/build.sh" "$OPT" "$WORK"
+	put "$HERE/modem/files" modem
+	reload
+	systemd-tmpfiles --create exynos-modem.conf
+	systemctl -q enable exynos-modem pixel8-modem sit-proxy ModemManager
+	systemctl -q --global enable pixel8-call-audio
+	say "modem: done"
+}
+
+camera() {
+	need pipewire pipewire-plugin-libcamera git-core gcc gcc-c++ meson ninja-build pkgconf-pkg-config python3-jinja2 python3-ply python3-pyyaml \
+		openssl gnutls-devel libyaml-devel libevent-devel systemd-devel dbus-devel glib2-devel gstreamer1-devel gstreamer1-plugins-base-devel
+	"$HERE/camera/build.sh" "$OPT" "$WORK"
+	put "$HERE/camera/files" camera
+	reload
+	say "camera: done"
+}
+
+waydroid() {
+	need waydroid
+	install -D -m 755 "$HERE/waydroid/waydroid-setup" /usr/local/bin/waydroid-setup
+	say "waydroid: now run waydroid-setup as the user of the desktop, without sudo. waydroid-setup --undo takes it out again"
+}
+
+undo() {
+	# No loud speakers without the calibration and the protection: not now, and not by the level that the sound system saved
+	rm -f /usr/lib/udev/rules.d/99-pixel8-speaker.rules
+	udevadm control --reload
+	if have amixer; then
+		for name in "Analog PCM Volume" "R Analog PCM Volume"; do amixer -q -c aocaudio cset name="$name" 0 2>/dev/null || true; done
+	fi
+	quiet_state /var/lib/alsa/asound.state
+	for unit in pixel8-firmware pixel8-thermal pixel8-panel-glow exynos-modem pixel8-modem sit-proxy; do
+		systemctl -q disable $unit 2>/dev/null || true
+	done
+	for unit in pixel8-speaker-rotate pixel8-call-audio; do systemctl -q --global disable $unit 2>/dev/null || true; done
+	if [ "$(cat "$STATE/modemmanager" 2>/dev/null)" = disabled ]; then systemctl -q disable ModemManager || true; fi
+	rm -f "$STATE/modemmanager"
+	undo_files
+	rm -rf /opt/pixel8
+	reload
+	say "taken out. These stay: the firmware and the calibration, which the kernel needs (/lib/firmware, /var/lib/pixel8),"
+	say "the settings that the modem saved (/var/lib/exynos-modem), and the packages that were installed"
+}
+
+# quiet_state FILE: the level of the speakers in the saved state of the mixer. alsactl cannot save it again, as it stops at
+# a control that only the driver may read
+quiet_state() {
+	[ -e "$R$1" ] || return 0
+	sed "/name 'R* *Analog PCM Volume'/,/value/s/value [0-9][0-9]*/value 0/" "$R$1" > "$R$1.part"
+	cat "$R$1.part" > "$R$1"
+	rm -f "$R$1.part"
+}
+
+undo_files() {
+	for part in files modem camera; do
+		[ -e "$STATE/$part.files" ] || continue
+		while read -r f; do take "$f"; done < "$STATE/$part.files"
+		mv "$STATE/$part.files" "$STATE/undone"
+		forget "$STATE/undone"
+	done
+}
+
+# ---- what is there ----
+
+# ask NAME TEST
+ask() { if eval "$2" >/dev/null 2>&1; then echo "ok       $1"; else echo "MISSING  $1"; fi; }
+
+check() {
+	ask 'kernel: graphics' 'ls /dev/dri/renderD*'
+	ask 'kernel: screen' 'ls /sys/class/backlight/19440000.dsi.0'
+	ask 'firmware of this phone' 'ls /lib/firmware/google/*/aoc.bin* /var/lib/pixel8/firmware/google/*/aoc.bin* 2>/dev/null | grep .'
+	ask 'calibration of the speakers' '[ -s /var/lib/pixel8/speaker.cal ]'
+	ask 'sound card' 'grep aocaudio /proc/asound/cards'
+	ask 'heat and charging' 'systemctl is-active pixel8-thermal'
+	ask 'light sensor' 'systemctl is-active pixel8-panel-glow'
+	ask 'sleep by itself' 'busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager IdleAction | grep suspend'
+	ask 'programs of the modem' '[ -x /opt/pixel8/sbin/ModemManager ] && systemctl is-active exynos-modem sit-proxy'
+	ask 'modem' 'systemctl is-active ModemManager && mmcli -L | grep Modem/'
+	ask 'calls over LTE' 'ls /lib/firmware/samsung/s5300/carrierconfig/ims.db /var/lib/pixel8/firmware/samsung/s5300/carrierconfig/ims.db 2>/dev/null | grep .'
+	ask 'three cameras' '[ "$(timeout 20 /opt/pixel8/bin/cam -l 2>/dev/null | grep -c "^[0-9]:")" = 3 ]'
+	systemctl --failed --no-legend --plain | sed 's/ .*//; s/^/FAILED   /'
+}
+
+# ---- start ----
+
+main() {
+	the_phone
+	case ${1:-} in
+	check | undo)
+		[ $# = 1 ] || stop "$1 stands alone"
+		"$1"
+		[ "$1" = check ] || say "please restart the phone now"
+		return
+		;;
+	esac
+	[ $# -gt 0 ] || set -- files modem camera
+	for part in "$@"; do
+		case $part in files | modem | camera | waydroid) ;; *) stop "unknown word: $part. They are at the start of install.sh" ;; esac
+	done
+	need curl tar gzip diffutils findutils
+	WORK=$(mktemp -d /var/tmp/pixel8-setup.XXXXXX)
+	trap 'rm -rf "${WORK:?}"' EXIT
+	trap 'exit 1' INT TERM HUP
+	# The files next to this script, if it was started from a copy of the repository. Through the pipe $0 is only "sh", and
+	# what is in the current folder is nobody's business
+	HERE=
+	case $0 in install.sh | */install.sh) HERE=$(cd "$(dirname "$0")" && pwd) ;; esac
+	if [ -z "$HERE" ] || [ ! -e "$HERE/modem/build.sh" ]; then
+		say "fetching $REPO ($REF)"
+		HERE=$WORK/repo
+		mkdir "$HERE"
+		curl -fsSL "https://codeload.github.com/$REPO/tar.gz/$REF" | tar -xzf - -C "$HERE" --strip-components=1 || stop "the repository could not be fetched"
+	fi
+	for part in "$@"; do "$part"; done
+	install -D -m 755 "$HERE/install.sh" "$OPT/bin/pixel8-setup"
+	say "please restart the phone now"
+}
+
+# In one piece at the end, so that nothing runs if the download breaks off
+[ -n "$R" ] || main "$@"

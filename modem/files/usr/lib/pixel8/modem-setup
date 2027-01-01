@@ -1,0 +1,196 @@
+#!/bin/sh
+# Give the modem its firmware, radio calibration and identity, all from this phone's own partitions, which are only read.
+# The driver asks for them when it binds. They are kept in memory, readable by root only, and never printed.
+# "modem-setup --check" runs in the background after that, see at the end of the settings.
+set -u; umask 077
+. "${0%/*}/android"
+W=$R/run/pixel8; FW=$W/fw; D=$FW/samsung/s5300; T=$W/modem; mkdir -p "$D/modem/images/default" "$D/efs" "$FW/google" "$T"
+ln -sfn ../samsung/s5300 "$FW/google/s5300"	# the name in older kernels
+fail() { echo "modem: $*" >&2; exit 1; }
+say() { echo "$*" >&2; }
+mnt() { p=$(part "$1") && mount_ro "$p" "$2"; }
+gone() { ! mountpoint -q "$1" || umount "$1"; }
+trap 'for m in efs userdata persist; do gone "$T/$m"; done' EXIT
+
+# ---- the settings of the modem ----
+
+# While it runs it saves them, and wants to start with what it saved last. Android has them on its partitions, exynos-modem
+# in its own folder, as Android's are never written. Whatever was saved last is taken, and served by exynos-modem as well.
+SAVED=$R/var/lib/exynos-modem; KEEP=$R/var/lib/pixel8; (umask 022; mkdir -p "$KEEP")
+ANDROIDS=$KEEP/modem-android-settings		# the way back, see the README
+LINUX=yes; [ ! -e "$ANDROIDS" ] || LINUX=
+
+# whole SAVED ORIGINAL: exynos-modem gets such a file in parts. One that lacks some must never reach the modem
+whole() {
+	python3 - "$1" "$2" <<'E2'
+import sys
+new, old = (open(f, 'rb').read() for f in sys.argv[1:])
+empty = bytes(4096)
+sys.exit(len(new) != len(old) or new[:4] != old[:4] or
+         any(new[i:i + 4096] == empty != old[i:i + 4096] for i in range(0, len(old), 4096)))
+E2
+}
+
+# aside FILE FOLDER: exynos-modem serves what it has to the modem, so a file that must not be used has to go. The first one
+# that comes into the folder stays there, those of later starts replace each other
+MOVED=
+aside() {
+	[ -e "$SAVED/$1" ] || return 0
+	to=$KEEP/$2; [ ! -e "$to/$1" ] || to=$to-latest
+	mkdir -p "$to/${1%/*}" && mv -f "$SAVED/$1" "$to/$1" && MOVED="$MOVED $1:$to"
+}
+back() {
+	for f in $MOVED; do [ -e "$SAVED/${f%%:*}" ] || mv "${f#*:}/${f%%:*}" "$SAVED/${f%%:*}"; done
+	MOVED=
+}
+
+# settings: put them in place, for the driver, which reads them again at each start of the modem. Sets USED if some of them
+# were saved here and not by Android
+settings() {
+	USED=
+	if [ -z "$LINUX" ]; then
+		for f in efs/nv_normal.bin efs/nv_protected.bin replay/dds.bin; do aside "$f" modem-not-used; done
+	fi
+	for f in nv_normal.bin nv_protected.bin; do
+		from=$T/efs/$f
+		if [ -n "$LINUX" ] && [ "$SAVED/efs/$f" -nt "$from" ]; then
+			if whole "$SAVED/efs/$f" "$from"; then from=$SAVED/efs/$f; USED=yes
+			else aside "efs/$f" modem-incomplete; say "$f of exynos-modem is not complete and is put aside, taking Android's"; fi
+		fi
+		# With its time, exynos-modem compares it
+		cp -p "$from" "$D/efs/$f.new" && mv -f "$D/efs/$f.new" "$D/efs/$f" || fail "no $f"
+	done
+	from=$T/userdata/replay/dds.bin
+	if [ -n "$LINUX" ] && [ -s "$SAVED/replay/dds.bin" ] && { [ ! -s "$from" ] || [ "$SAVED/replay/dds.bin" -nt "$from" ]; }; then
+		from=$SAVED/replay/dds.bin; USED=yes
+	fi
+	# Packed anew, as the modem stops shortly after the start if the archive is old. Never leave one of an earlier try
+	rm -f "$D/replay_region.bin"
+	python3 - "$from" "$D/replay_region.bin" 2>/dev/null <<'E2' || say "no settings of an earlier session"
+import os, sys, tarfile, time
+data = open(sys.argv[1], 'rb').read(); size = 512 * 1024
+if not data or len(data) > size - 1536: sys.exit(1)
+i = tarfile.TarInfo('replay/dds.bin'); i.size, i.mode, i.uid, i.gid, i.uname, i.gname, i.mtime = len(data), 0o666, 1001, 1000, 'radio', 'system', int(time.time())
+open(sys.argv[2] + '.new', 'wb').write((i.tobuf(tarfile.GNU_FORMAT) + data).ljust(size, b'\0'))
+os.rename(sys.argv[2] + '.new', sys.argv[2])
+E2
+}
+
+# Bad settings let the modem come online and stop some seconds later, and the driver would start it with the same ones for
+# ever. So each start with saved settings is a trial: this file is there until --check has seen the modem stay up.
+TRIAL=$KEEP/modem-trial
+STAYS=90			# seconds. The driver takes the modem for stable after 60
+only_androids() { : > "$ANDROIDS"; rm -f "$TRIAL"; LINUX=; say "$1. From now on with Android's settings, as long as $ANDROIDS is there"; }
+# The ports as they are now. They get new numbers when the driver starts the modem again
+ports() {
+	for f in "$R"/sys/class/wwan/wwan0at*; do
+		# shellcheck disable=SC2012,SC2046 # the number, then the name
+		[ ! -e "$f" ] || { set -- $(ls -di "$f") && echo "$1 ${f##*/}"; }
+	done
+}
+if [ "${1:-}" = --check ]; then
+	[ -e "$TRIAL" ] && [ -s "$W/modem-port" ] || exit 0
+	# The phone may go down before the time is over. Then look at once: if the modem is up, that says nothing against it
+	trap : TERM
+	sleep $STAYS & wait $!; kill $! 2>/dev/null
+	if ports | grep -Fxq "$(cat "$W/modem-port")"; then rm -f "$TRIAL"; echo "the modem stays up with its saved settings"; exit 0; fi
+	only_androids "the modem did not stay up with its saved settings"
+	# It is not stopped here, in case it runs by now. The driver takes these when it starts it the next time
+	mnt efs "$T/efs" || fail "cannot read efs"; mnt modem_userdata "$T/userdata"
+	settings
+	exit 0
+fi
+
+M=; for d in "$R"/sys/bus/pci/devices/*; do
+	[ "$(cat "$d/vendor")" = 0x144d ] || continue
+	case $(cat "$d/class") in 0x0604*) ;; *) M=${d##*/} ;; esac	# not the bridge above it
+done
+[ -n "$M" ] || fail "none found on PCIe"
+
+IMG=; for s in $(slots); do
+	gone "$T/img"; mnt "modem$s" "$T/img" || continue
+	IMG=$T/img/images/default; [ -s "$IMG/modem.bin" ] && break; IMG=
+done
+[ -n "$IMG" ] || fail "no firmware on this phone"
+mnt efs "$T/efs" || fail "cannot read efs"; mnt modem_userdata "$T/userdata"; mnt persist "$T/persist"
+ln -sfn "$IMG/modem.bin" "$D/modem/images/default/modem.bin"
+
+P=$R/proc/device-tree/chosen/plat
+be32() { [ -r "$P/$1" ] && printf '%d' "0x$(od -An -tx1 -N4 "$P/$1" | tr -d ' \n')" || echo 0; }
+V=; for k in platform product stage variant major minor modem_sku modem_hw rf_sub; do V="$V $(be32 $k)"; done
+# shellcheck disable=SC2086 # a list of numbers
+IDS=$(python3 - "$IMG/hardware_config.json" $V 2>/dev/null <<'E2'
+import json, sys
+want = dict(zip(('platform', 'product', 'stage', 'variant', 'major', 'minor', 'rf_sku', 'modem_hw', 'rf_sub'), map(int, sys.argv[2:])))
+def walk(o):
+    if isinstance(o, dict):
+        if 'rfid' in o and 'hwinfo' in o: yield {}, o
+        for x in o.values():
+            for p, r in walk(x): yield {**{k: y for k, y in o.items() if not isinstance(y, (dict, list))}, **p}, r
+    elif isinstance(o, list):
+        for x in o: yield from walk(x)
+for p, r in walk(json.load(open(sys.argv[1]))):
+    a = {**p, **r}
+    if all(int(a.get(k, want[k])) == want[k] for k in want if k != 'variant'): print(int(r['rfid']), int(r['hwinfo'])); break
+E2
+)
+# shellcheck disable=SC2086
+python3 - "$D/handover.bin" "$T/persist/modem/cpsha" "$(readlink -f "$R/dev/disk/by-partlabel/devinfo")" "$R" $V ${IDS:-0 0} <<'E2' || fail "the identity of this phone is not complete"
+import os, struct, sys
+out, sha, dev, root = sys.argv[1:5]; pl, pr, st, va, mj, mn, sku, hw, sub, rfid, hwinfo = map(int, sys.argv[5:])
+def info(name):
+    try: b = open(dev, 'rb').read(8 << 20)
+    except OSError: b = b''
+    i = b.find(b'DIUS')
+    while i >= 0:
+        ln, kl = struct.unpack_from('<II', b, i + 4)
+        if 0 < kl <= ln <= 65536 and b[i + 12:i + 12 + kl].split(b'\0')[0] == name: return b[i + 12 + kl:i + 12 + ln].split(b'\0')[0]
+        i = b.find(b'DIUS', i + 4)
+    try: return open(root + '/proc/device-tree/chosen/config/' + name.decode(), 'rb').read().strip(b'\0')
+    except OSError: return b''
+i1, i2 = info(b'imei1'), info(b'imei2'); s = open(sha, 'rb').read(64) if os.path.exists(sha) else b''
+if len(i1) != 15 or len(s) != 64: sys.exit(1)
+open(out, 'wb').write(struct.pack('<16I', 1, pl, hwinfo, mj, mn, sku, hw, 0, 0, 0, sub, rfid, pr, st, va, 0) + i1.ljust(16, b'\0') + i2.ljust(16, b'\0') + s.ljust(65, b'\0'))
+E2
+
+# ---- the settings, for this start ----
+
+# Two trials without an end: twice the phone went down hard soon after the start of the modem
+if [ -n "$LINUX" ] && [ -e "$TRIAL" ] && [ $(($(wc -l < "$TRIAL"))) -ge 2 ]; then only_androids "the phone went down twice after the start of the modem"; fi
+settings
+# One copy of how it was before the modem ever started with them
+if [ -n "$USED" ] && [ ! -e "$KEEP/modem-before" ]; then
+	mkdir -p "$KEEP/modem-before.new" && for d in efs replay; do [ ! -d "$SAVED/$d" ] || cp -Rp "$SAVED/$d" "$KEEP/modem-before.new/"; done &&
+		mv "$KEEP/modem-before.new" "$KEEP/modem-before"
+fi
+
+# exynos-modem looks for the originals in the firmware folder. It needs them to complete what the modem sends in parts
+O=$R/lib/firmware/samsung/s5300/efs
+[ -e "$O" ] && [ ! -L "$O" ] || (umask 022; mkdir -p "${O%/*}" && ln -sfn /run/pixel8/fw/samsung/s5300/efs "$O") 2>/dev/null
+
+# ---- start ----
+
+kernel_looks_in "${FW#"$R"}"
+modprobe s5xxx_modem; B=$R/sys/bus/pci/drivers/s5xxx-modem
+# 1 if the modem was started and did not come online, 2 if it was not even started
+start() {
+	[ ! -e "$B/$M" ] || echo "$M" > "$B/unbind"
+	echo "$M" > "$B/bind" || { say "the driver did not take it"; return 2; }
+	i=0; while [ $i -lt 60 ]; do
+		i=$((i + 1))
+		ports | head -n 1 > "$W/modem-port"
+		[ ! -s "$W/modem-port" ] || { echo "online after $i s"; return 0; }
+		sleep 1
+	done
+	say "it did not come online"; return 1
+}
+if [ -n "$USED" ]; then echo trial >> "$TRIAL"; sync; else rm -f "$TRIAL"; fi
+start; r=$?
+if [ $r = 2 ]; then sleep 2; start; r=$?; fi		# a passing error, which has nothing to do with the settings
+[ $r != 0 ] || exit 0
+rm -f "$TRIAL"
+[ $r = 1 ] && [ -n "$USED" ] || fail "it does not start"
+say "once more, with Android's settings"
+LINUX=; MOVED=; settings
+start || { back; fail "it does not start with Android's settings either"; }
+only_androids "the modem did not come online with its saved settings"

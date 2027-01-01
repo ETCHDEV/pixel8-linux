@@ -1,0 +1,15 @@
+[Unit]
+Description=Copy the firmware of this Pixel 8 from its Android partitions
+# At each start: the copies are made once, but drivers may have looked for them too early
+DefaultDependencies=no
+After=local-fs.target systemd-udev-trigger.service
+Conflicts=shutdown.target
+Before=sysinit.target shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/pixel8/firmware-setup
+
+[Install]
+WantedBy=sysinit.target

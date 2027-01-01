@@ -15,10 +15,10 @@ set -euo pipefail
 [ $EUID = 0 ] || exec sudo "$0" "$@"
 HERE=$(dirname "$(readlink -f "$0")"); W=/var/lib/waydroid; O=$W/overlay/vendor; LIB=/usr/local/lib/waydroid-mesa; CAMLIB=/usr/local/lib/waydroid-camera; CFG=$W/waydroid.cfg; MNT=
 MESA=mesa-26.3.2-android13-arm64-r2.tgz
-URL=https://github.com/ETCHDEV/waydroid-mali/releases/download/v2/$MESA
+URL=https://github.com/ETCHDEV/pixel8-linux/releases/download/v2/$MESA
 SHA256=6b2ec2774838df1564d4ebda3a255e2563c32b18bb8f6306f083dee7c8da948a
 CAMERA=camera-0.8.0-android13-arm64.tgz
-CAMURL=https://github.com/ETCHDEV/waydroid-mali/releases/download/v2/$CAMERA
+CAMURL=https://github.com/ETCHDEV/pixel8-linux/releases/download/v2/$CAMERA
 CAMSHA256=41a3a61972df7fce9ffe5a68ef807efdbbe879b5071bcdfc71dee6c312971d7f
 say() { echo "  $*"; }; die() { echo "waydroid-setup: $*" >&2; exit 1; }
 TMP=

@@ -1,0 +1,3 @@
+# Fedora takes bfq for all sd* disks. It lets only one program read at a time, which costs UFS storage most of its speed:
+# 8000 instead of 44000 small reads a second with eight programs, and single reads that wait 50 ms instead of 6.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]", SUBSYSTEMS=="platform", DRIVERS=="exynos-ufshc|ufshcd-*", ATTR{queue/scheduler}="mq-deadline"

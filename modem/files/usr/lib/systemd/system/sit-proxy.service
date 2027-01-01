@@ -1,0 +1,14 @@
+[Unit]
+Description=Share the control channel of the modem between programs
+ConditionPathExists=/opt/pixel8/bin/sit-proxy
+After=exynos-modem.service pixel8-modem.service
+Before=ModemManager.service
+
+[Service]
+RuntimeDirectory=sit-proxy
+ExecStart=/opt/pixel8/bin/sit-proxy
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Files and settings that the modem asks the phone for
+ConditionPathExists=/opt/pixel8/bin/exynos-modem
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=pixel8-modem.service ModemManager.service
+
+[Service]
+UMask=0077
+StateDirectory=exynos-modem
+StateDirectoryMode=0700
+ExecStart=/opt/pixel8/bin/exynos-modem --boot-dev none --oem-gems-dev /dev/wwan0oemipc1 --oem-radioext-dev /dev/wwan0oemipc0 --oem-ml-dev /dev/wwan0oemipc2 --oem-gipc-dev /dev/wwan0oemipc3 --rfs-dev /dev/wwan0rfs0 --uecap-dir /lib/firmware/samsung/s5300/uecapconfig --property-dir /run/exynos-modem/properties --state-dir /var/lib/exynos-modem
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

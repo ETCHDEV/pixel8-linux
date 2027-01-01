@@ -1,0 +1,20 @@
+[Unit]
+Description=Sound of phone calls on the Pixel 8
+After=wireplumber.service
+PartOf=wireplumber.service
+ConditionUser=!@system
+# Not for ever, if there is a real error
+StartLimitIntervalSec=10min
+StartLimitBurst=20
+
+[Service]
+Type=dbus
+BusName=org.mobian_project.CallAudio
+ExecStart=/usr/lib/pixel8/call-audio
+Restart=on-failure
+RestartSec=2
+# PyGObject is missing
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=wireplumber.service

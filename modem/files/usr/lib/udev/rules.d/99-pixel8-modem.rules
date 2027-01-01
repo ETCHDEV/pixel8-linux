@@ -1,0 +1,29 @@
+# How ModemManager finds the parts of the Exynos modem, from Trijal08/pmaports
+ACTION=="add|change", SUBSYSTEM=="wwan", KERNEL=="wwan*", TAG+="systemd"
+
+SUBSYSTEM=="wwan|net", DRIVERS=="s5xxx-modem", ATTRS{of_node/compatible}=="samsung,s5300-modem", ENV{.MODEM}="s5300"
+SUBSYSTEM=="wwan|net", DRIVERS=="s5xxx-modem", ATTRS{of_node/compatible}=="samsung,s5400-modem", ENV{.MODEM}="s5400"
+
+ACTION=="add|change", SUBSYSTEM=="wwan", KERNEL=="wwan*sit*", \
+  ENV{ID_MM_DEVICE_PROCESS}="1", ENV{ID_MM_PORT_TYPE_SIT}="1", ENV{ID_MM_SIT_PROXY}="1", \
+  ENV{ID_MM_SIT_CARRIER_CONFIG_DIRECTORY}="/lib/firmware/samsung/$env{.MODEM}/carrierconfig"
+
+ACTION=="add|change", SUBSYSTEM=="wwan", KERNEL=="wwan*sit*", \
+  ENV{ID_MM_SIT_DEVICE_SW_VERSION}="17", \
+  ENV{ID_MM_SIT_CP_SW_VERSION}="67"
+
+ACTION=="add|change", SUBSYSTEM=="wwan", KERNEL=="wwan*at*", ENV{ID_MM_PORT_IGNORE}="1"
+
+ACTION!="add|change|move|bind", GOTO="pixel8_modem_end"
+SUBSYSTEM!="wwan|net", GOTO="pixel8_modem_end"
+
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="s5xxx-modem", KERNEL=="wwan*", NAME="rmnet0", ENV{ID_MM_PHYSDEV_UID}="$env{.MODEM}-$id-stack0", RUN+="/usr/libexec/exynos-modem-links $id"
+SUBSYSTEM=="net", DRIVERS=="s5xxx-modem", ENV{ID_MM_PORT_WWAN_STATIC_LINK}="1"
+
+SUBSYSTEM=="wwan", DRIVERS=="s5xxx-modem", KERNEL=="wwan*sit0", ENV{ID_MM_PHYSDEV_UID}="$env{.MODEM}-$id-stack0", ENV{ID_MM_SIT_LOGICAL_STACK}="0"
+SUBSYSTEM=="wwan", DRIVERS=="s5xxx-modem", KERNEL=="wwan*sit1", ENV{ID_MM_PHYSDEV_UID}="$env{.MODEM}-$id-stack1", ENV{ID_MM_SIT_LOGICAL_STACK}="1"
+SUBSYSTEM=="net", DRIVERS=="s5xxx-modem", KERNEL=="rmnet[0-9]|rmnet1[0-4]", ENV{ID_MM_PHYSDEV_UID}="$env{.MODEM}-$id-stack0"
+SUBSYSTEM=="net", DRIVERS=="s5xxx-modem", KERNEL=="rmnet1[5-9]|rmnet2[0-9]", ENV{ID_MM_PHYSDEV_UID}="$env{.MODEM}-$id-stack1"
+SUBSYSTEM=="wwan", DRIVERS=="s5xxx-modem", KERNEL=="wwan*at*", ENV{ID_MM_PHYSDEV_UID}="$env{.MODEM}-$id-stack0"
+
+LABEL="pixel8_modem_end"

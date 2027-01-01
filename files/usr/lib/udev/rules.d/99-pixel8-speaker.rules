@@ -1,0 +1,3 @@
+# Load the calibration of the speakers and set their level each time the sound card appears, also if that is late or once
+# more. The rule of alsa-utils, which brings back the stored state of the mixer, comes before this one.
+ACTION=="add", SUBSYSTEM=="sound", KERNEL=="controlC*", ATTRS{id}=="aocaudio", TAG+="systemd", ENV{SYSTEMD_WANTS}+="pixel8-speaker.service"

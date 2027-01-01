@@ -1,0 +1,15 @@
+[Unit]
+Description=Start the modem with the firmware of this phone
+Wants=exynos-modem.service pixel8-modem-check.service
+After=exynos-modem.service pixel8-firmware.service
+Before=ModemManager.service sit-proxy.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Long enough for one more try with the same settings and one with Android's
+TimeoutStartSec=180
+ExecStart=/usr/lib/pixel8/modem-setup
+
+[Install]
+WantedBy=multi-user.target

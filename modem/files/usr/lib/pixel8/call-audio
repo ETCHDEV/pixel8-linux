@@ -1,0 +1,289 @@
+#!/usr/bin/python3
+# Sound of phone calls. The modem and the audio processor exchange it without
+# Linux, so callaudiod and PipeWire can't reach it. This offers callaudiod's
+# interface to the dialer, and sets the driver's own controls instead.
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+try:
+    import gi
+    gi.require_version('Gio', '2.0')
+    from gi.repository import Gio, GLib
+except (ImportError, ValueError) as e:
+    print(f'PyGObject is missing, calls will have no sound: {e}', flush=True)
+    sys.exit(78)                # the service is not started again for this one
+os.environ['LC_ALL'] = 'C'  # the words of pactl are read below
+
+MM = 'org.freedesktop.ModemManager1'
+NAME = 'org.mobian_project.CallAudio'
+PATH = '/org/mobian_project/CallAudio'
+XML = f'''<node><interface name="{NAME}">
+<method name="SelectMode"><arg name="mode" type="u" direction="in"/><arg name="success" type="b" direction="out"/></method>
+<method name="EnableSpeaker"><arg name="enable" type="b" direction="in"/><arg name="success" type="b" direction="out"/></method>
+<method name="MuteMic"><arg name="mute" type="b" direction="in"/><arg name="success" type="b" direction="out"/></method>
+<property name="AudioMode" type="u" access="read"/><property name="SpeakerState" type="u" access="read"/><property name="MicState" type="u" access="read"/>
+</interface></node>'''
+SOUND = {1, 2, 4, 5}        # dialing, ringing out, active, held
+UNITY = 817                 # 0 dB, a step is 0.125 dB
+# loudest level in dB, and how far the volume keys go down from there
+EARPIECE = (-14, 36)
+SPEAKER = (0, 36)
+
+calls = {}
+in_call = speaker = muted = False
+call_volume = 0.6           # calls have their own, the keys change it
+sink = None                 # the output that was in use when the call began, and its level
+media_volume = None
+watcher = None
+told = None                 # the control and its level that were set last
+retry = 0
+failed = 0
+system = session = None
+awake = None                # keeps the phone from sleeping
+
+
+def run(*command):
+    """What a program says, None if it is missing, too slow or did not work."""
+    try:
+        r = subprocess.run(command, stdout=subprocess.PIPE, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(e, flush=True)
+        return None
+    return None if r.returncode else r.stdout
+
+
+def cset(name, value):
+    if run('amixer', '-q', '-c', 'aocaudio', 'cset', 'name=' + name, value) is None:
+        print('failed to set', name, flush=True)
+        return False
+    return True
+
+
+def volume():
+    m = re.search(r'(\d+)%', sink and run('pactl', 'get-sink-volume', sink) or '')
+    return min(int(m.group(1)), 100) / 100 if m else None
+
+
+def set_volume(value):
+    if sink and value is not None:
+        run('pactl', 'set-sink-volume', sink, f'{round(value * 100)}%')
+
+
+def apply_volume():
+    global call_volume, told
+    now = volume()
+    if now is not None:
+        call_volume = now
+    top, span = SPEAKER if speaker else EARPIECE
+    level = round(UNITY + 8 * (top - span * (1 - call_volume)))
+    want = ('Speaker Playback Volume', f'{level},{level}') if speaker else ('Earpiece Playback Volume', str(level))
+    if want != told:            # there are many events, and most are about something else
+        told = want if cset(*want) else None
+    return told is not None
+
+
+def props():
+    return {'AudioMode': GLib.Variant('u', in_call), 'SpeakerState': GLib.Variant('u', speaker),
+            'MicState': GLib.Variant('u', not muted)}
+
+
+def notify():
+    if session:
+        session.emit_signal(None, PATH, 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                            GLib.Variant('(sa{sv}as)', (NAME, props(), [])))
+
+
+def sink_event(stream, result):
+    try:
+        line = stream.read_line_finish_utf8(result)[0]
+    except GLib.Error:
+        return
+    if line is None or not in_call:
+        return
+    if not sink and re.search("'(new|change)' on (sink #|server)", line):
+        find_sink()
+    if sink and "'change' on sink #" in line:
+        apply_volume()
+    stream.read_line_async(GLib.PRIORITY_DEFAULT, None, sink_event)
+
+
+def find_sink():
+    """The default output, and make its level the one of the call. The keys change that level."""
+    global sink, media_volume
+    name = (run('pactl', 'get-default-sink') or '').strip()
+    # Right after WirePlumber has started there is none, or only a stand-in. Then an event tells when to look again
+    if not name or name == 'auto_null' or name.startswith('@'):
+        return
+    sink = name
+    media_volume = volume()
+    if media_volume is None:
+        sink = None
+    set_volume(call_volume)
+
+
+def start():
+    """The call itself first. It does not need the sound system, which may be busy or missing."""
+    global in_call, watcher, media_volume, sink, told
+    sink = media_volume = told = None
+    apply_volume()          # before the sound, it would start at full level
+    cset('Mic Capture Switch', 'on')
+    if not cset('Call Downlink Switch', 'on'):
+        return False
+    in_call = True
+    # The default output can change during the call, this one is put back at the end
+    find_sink()
+    try:
+        watcher = Gio.Subprocess.new(['pactl', 'subscribe'], Gio.SubprocessFlags.STDOUT_PIPE)
+        Gio.DataInputStream.new(watcher.get_stdout_pipe()).read_line_async(
+            GLib.PRIORITY_DEFAULT, None, sink_event)
+    except GLib.Error as e:
+        print('the volume keys will not work in this call:', e.message, flush=True)
+    return True
+
+
+def stop():
+    global in_call, speaker, muted, watcher, call_volume, sink, told
+    in_call = speaker = muted = False
+    now = volume()
+    if now is not None:
+        call_volume = now
+    set_volume(media_volume)
+    sink = told = None
+    cset('Call Downlink Switch', 'off')
+    cset('Speaker Playback Volume', f'{UNITY},{UNITY}')
+    cset('Mic Capture Switch', 'on')
+    if watcher:
+        watcher.force_exit()
+        watcher = None
+
+
+def stay_awake(on):
+    # The dialer only does this once a call is answered, not while it rings
+    global awake
+    if on and awake is None:
+        try:
+            r, fds = system.call_with_unix_fd_list_sync(
+                'org.freedesktop.login1', '/org/freedesktop/login1',
+                'org.freedesktop.login1.Manager', 'Inhibit',
+                GLib.Variant('(ssss)', ('sleep', 'Phone call', 'A call is ringing or active', 'block')),
+                GLib.VariantType('(h)'), Gio.DBusCallFlags.NONE, 5000, None, None)
+            awake = fds.get(r.unpack()[0])
+        except GLib.Error as e:
+            print('cannot keep the phone awake:', e.message, flush=True)
+    elif not on and awake is not None:
+        os.close(awake)
+        awake = None
+
+
+def again():
+    global retry
+    retry = 0
+    update()
+    return False
+
+
+def update():
+    global retry, failed
+    stay_awake(any(s not in (0, 7) for s in calls.values()))
+    want = any(s in SOUND for s in calls.values())
+    if want == in_call:
+        failed = 0
+        return
+    if want and not start():
+        failed += 1
+        if failed < 10 and not retry:
+            retry = GLib.timeout_add(1000, again)
+        return
+    if not want:
+        stop()
+    failed = 0
+    print('call sound', 'on' if want else 'off', flush=True)
+    notify()
+
+
+def method(bus, sender, path, iface, name, args, call):
+    global speaker, muted
+    value, = args.unpack()
+    ok = True
+    if name == 'EnableSpeaker':
+        speaker = value
+        ok = apply_volume() if in_call else True
+    elif name == 'MuteMic':
+        muted = value
+        ok = cset('Mic Capture Switch', 'off' if value else 'on') if in_call else True
+    print(name, value, ok, flush=True)
+    call.return_value(GLib.Variant('(b)', (ok,)))
+    notify()
+
+
+def on_bus(bus, name):
+    global session
+    session = bus
+    bus.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], method,
+                        lambda b, s, p, i, prop: props()[prop], None)
+
+
+def state_changed(bus, sender, path, iface, name, args):
+    calls[path] = args.unpack()[1]
+    update()
+
+
+def call_deleted(bus, sender, path, iface, name, args):
+    calls.pop(args.unpack()[0], None)
+    update()
+
+
+def owner_changed(bus, sender, path, iface, name, args):
+    if not args.unpack()[2]:
+        calls.clear()
+        update()
+
+
+def known_calls():
+    """The calls that ModemManager has already. It only tells changes, and an active call has none until it ends."""
+    def ask(path, iface, method, args=None):
+        return system.call_sync(MM, path, iface, method, args, None, Gio.DBusCallFlags.NO_AUTO_START, 5000, None).unpack()[0]
+    try:
+        objects = ask('/' + MM.replace('.', '/'), 'org.freedesktop.DBus.ObjectManager', 'GetManagedObjects')
+    except GLib.Error:          # it does not run
+        return
+    for o in objects.values():
+        for path in o.get(MM + '.Modem.Voice', {}).get('Calls', []):
+            try:
+                calls[path] = ask(path, 'org.freedesktop.DBus.Properties', 'Get', GLib.Variant('(ss)', (MM + '.Call', 'State')))
+            except GLib.Error:  # over in the meantime
+                pass
+
+
+def main():
+    global system
+    for name, package in (('amixer', 'alsa-utils'), ('pactl', 'pulseaudio-utils')):
+        if not shutil.which(name):
+            print(f'{name} ({package}) is missing, calls will not sound right', flush=True)
+    system = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+    F = Gio.DBusSignalFlags.NONE
+    system.signal_subscribe(MM, MM + '.Call', 'StateChanged', None, None, F, state_changed)
+    system.signal_subscribe(MM, MM + '.Modem.Voice', 'CallDeleted', None, None, F, call_deleted)
+    system.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
+                            '/org/freedesktop/DBus', MM, F, owner_changed)
+    known_calls()
+    # The sound card settings are saved and come back at the next start. Left on,
+    # this keeps the amplifiers running for ever.
+    if not any(s in SOUND for s in calls.values()):
+        cset('Call Downlink Switch', 'off')
+    update()
+    loop = GLib.MainLoop()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, loop.quit)
+    Gio.bus_own_name(Gio.BusType.SESSION, NAME,
+                     Gio.BusNameOwnerFlags.REPLACE | Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT,
+                     on_bus, None, lambda *a: loop.quit())
+    loop.run()
+    if in_call:
+        stop()
+
+
+if __name__ == '__main__':
+    main()
