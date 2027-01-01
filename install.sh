@@ -5,7 +5,7 @@
 #
 #   install.sh                 all parts: files, graphics, modem, camera
 #   install.sh files           firmware, speakers, heat and charging, sleep, sensors, sound settings
-#   install.sh graphics        Mesa 26.3, where the distribution has an older one and this knows where to get it
+#   install.sh graphics        Mesa 26.3 where the distribution has an older one, and fixes for crashes of browsers
 #   install.sh modem           calls, texts and mobile data. Builds ModemManager and the programs next to it
 #   install.sh camera          the three cameras. Builds libcamera and the plugin of PipeWire
 #   install.sh waydroid        Android apps with the graphics chip and the cameras, see waydroid/README.md
@@ -88,7 +88,22 @@ debian() {
 	libevent-devel) echo libevent-dev ;;
 	libgudev-devel) echo libgudev-1.0-dev ;;
 	libyaml-devel) echo libyaml-dev ;;
+	elfutils-libelf-devel) echo libelf-dev ;;
+	expat-devel) echo libexpat1-dev ;;
+	libX11-devel) echo libx11-dev libx11-xcb-dev ;;
+	libXext-devel) echo libxext-dev ;;
+	libXfixes-devel) echo libxfixes-dev ;;
+	libXrandr-devel) echo libxrandr-dev ;;
+	libdrm-devel) echo libdrm-dev ;;
+	libglvnd-devel) echo libglvnd-dev libglvnd-core-dev ;;
+	libxcb-devel) echo libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev ;;
+	libxshmfence-devel) echo libxshmfence-dev ;;
 	libxslt) echo xsltproc ;;
+	libzstd-devel) echo libzstd-dev ;;
+	wayland-devel) echo libwayland-dev libwayland-egl-backend-dev ;;
+	wayland-protocols-devel) echo wayland-protocols ;;
+	xz) echo xz-utils ;;
+	zlib-devel) echo zlib1g-dev ;;
 	linux-firmware) echo linux-firmware-misc ;;
 	pipewire-plugin-libcamera) echo libspa-0.2-libcamera ;;
 	pipewire-utils) echo pipewire-bin ;;
@@ -172,8 +187,34 @@ files() {
 	say "files: done"
 }
 
-# The graphics chip needs Mesa 26.3
 graphics() {
+	mesa
+	# Programs with GTK 4 crash without this, see graphics/build.sh. The phone works without it too, so no reason to stop
+	need gcc meson ninja-build pkgconf-pkg-config git-core bison flex xz python3-mako python3-packaging python3-pyyaml libdrm-devel \
+		wayland-devel wayland-protocols-devel expat-devel libX11-devel libXext-devel libXfixes-devel libXrandr-devel libxcb-devel \
+		libxshmfence-devel libglvnd-devel zlib-devel libzstd-devel elfutils-libelf-devel
+	if "$HERE/graphics/build.sh" "$OPT" "$WORK"; then
+		put "$HERE/graphics/mesa-egl" mesa-egl
+	else
+		say "graphics: without the fix for programs with GTK 4. Browsers may crash when they change to the full screen"
+	fi
+	video
+	say "graphics: done"
+}
+
+# GStreamer before 1.28.8 has a fault with VP9 on the video chip
+video() {
+	version=
+	if have rpm; then version=$(rpm -q --qf '%{version}' gstreamer1 2>/dev/null) || version=; fi
+	if have dpkg-query; then version=$(dpkg-query -W -f '${Version}' libgstreamer1.0-0 2>/dev/null) || version=; fi
+	case $version in
+	1.[0-9].* | 1.1[0-9].* | 1.2[0-7].* | 1.28.[0-7] | 1.28.[0-7][!0-9]*) put "$HERE/video" video ;;
+	*) if [ -e "$STATE/video.files" ]; then undo_part video; fi ;;
+	esac
+}
+
+# The graphics chip needs Mesa 26.3
+mesa() {
 	version=
 	if have rpm; then version=$(rpm -q --qf '%{version}' mesa-dri-drivers 2>/dev/null) || version=; fi
 	if have dpkg-query; then version=$(dpkg-query -W -f '${Version}' libgl1-mesa-dri 2>/dev/null) || version=; fi
@@ -200,7 +241,7 @@ graphics() {
 		return 0
 	fi
 	DEBIAN_FRONTEND=noninteractive apt-get -y -q dist-upgrade < /dev/null || stop "Mesa could not be installed"
-	say "graphics: done"
+	say "graphics: Mesa $(dpkg-query -W -f '${Version}' libgl1-mesa-dri)"
 }
 
 modem() {
@@ -263,12 +304,14 @@ quiet_state() {
 }
 
 undo_files() {
-	for part in files graphics modem camera; do
-		[ -e "$STATE/$part.files" ] || continue
-		while read -r f; do take "$f"; done < "$STATE/$part.files"
-		mv "$STATE/$part.files" "$STATE/undone"
-		forget "$STATE/undone"
-	done
+	for part in files graphics mesa-egl video modem camera; do undo_part $part; done
+}
+
+undo_part() {
+	[ -e "$STATE/$1.files" ] || return 0
+	while read -r f; do take "$f"; done < "$STATE/$1.files"
+	mv "$STATE/$1.files" "$STATE/undone"
+	forget "$STATE/undone"
 }
 
 # ---- what is there ----

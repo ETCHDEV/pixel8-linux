@@ -8,7 +8,7 @@ The phone needs a kernel that knows it. That is [ETCHDEV/kernel-mainline](https:
 curl -fsSL https://raw.githubusercontent.com/ETCHDEV/pixel8-linux/main/install.sh | sudo sh
 ```
 
-Run it on the phone, then restart. It fetches this repository, installs missing packages and builds the programs for the modem and the cameras from source. That takes about six minutes, and the phone gets warm. You can read [`install.sh`](install.sh) first, it is short.
+Run it on the phone, then restart. It fetches this repository, installs missing packages and builds the programs for the modem and the cameras from source. That takes about ten minutes, and the phone gets warm. You can read [`install.sh`](install.sh) first, it is short.
 
 | Part | What works with it | Why it is not in the kernel or the distribution |
 |---|---|---|
@@ -19,6 +19,8 @@ Run it on the phone, then restart. It fetches this repository, installs missing 
 | | automatic brightness that leaves out the light of the screen | the sensor sits below the screen |
 | | no accidents: all partitions but the one of Linux can only be read and are hidden in file managers | the bootloader, the calibration and the modem's identity are on the same storage |
 | `graphics` | the graphics chip on Ubuntu 26.10 | it needs Mesa 26.3. This takes the finished package of Ubuntu 27.04, and nothing else from there |
+| | no crashes of browsers and other programs with GTK 4 | Mesa reports success when it could not share a picture. The patch is [`graphics/egl-export-failed.patch`](graphics/egl-export-failed.patch) |
+| | VP9 videos do not end the browser | a fault in GStreamer before 1.28.8, so the processor decodes VP9 until then. H.264, HEVC and AV1 use the video chip |
 | `modem` | calls with and without VoLTE, texts, mobile data | the plugin for this modem is not in the official ModemManager yet |
 | `camera` | all three cameras with autofocus, in apps that use PipeWire | the official libcamera does not know these camera blocks yet |
 | `waydroid` | Android apps with the graphics chip, storage, video, cameras | see [`waydroid`](waydroid), not part of the one command |
@@ -34,7 +36,7 @@ sudo /opt/pixel8/bin/pixel8-setup undo      # out again, and the files from befo
 ```
 
 ## What it does to the system
-- What is built goes to `/opt/pixel8`. No program of the distribution is replaced, so updates do not break it, and nothing here breaks updates. After an update of PipeWire run `camera` again
+- What is built goes to `/opt/pixel8`. No program of the distribution is replaced, so updates do not break it, and nothing here breaks updates. After an update of PipeWire run `camera` again, and after one of Mesa `graphics`
 - The other files go below `/usr`, the lists are in `/var/lib/pixel8/setup`
 - `undo` leaves the firmware and the calibration, which the kernel needs, the settings that the modem saved in `/var/lib/exynos-modem`, and the packages
 - Android's partitions are only read, and a rule keeps others from writing there by accident. Root can still lift it with `blockdev --setrw`. The modem's identity stays in memory and is never shown
