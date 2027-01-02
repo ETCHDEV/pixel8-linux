@@ -273,6 +273,7 @@ camera() {
 	# For the linker, or only for PipeWire if there is no library for this distribution
 	if [ -e "$OPT/lib/camera" ]; then put "$HERE/camera/files" camera; else put "$HERE/camera/plugin" camera; fi
 	reload
+	udevadm trigger --subsystem-match=dma_heap
 	say "camera: done"
 }
 

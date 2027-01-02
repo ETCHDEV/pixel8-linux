@@ -1,0 +1,2 @@
+# Whoever sits at the phone may have memory for pictures that apps read quickly, in blocks large enough for the camera
+SUBSYSTEM=="dma_heap", KERNEL=="system", TAG+="uaccess"

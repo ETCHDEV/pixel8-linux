@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arjun Talekar <ETCHDEV@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 13:35:58 +0530
+Subject: [PATCH] pipeline: exynos-becore: Report what each mode can really do
+
+A mode was taken for a stream if it was as wide. 2016x1136 is as wide as
+1920x1440 but not as high, so the back end refused the stream at 60 pictures
+a second, and the application waited for ever. Compare the picture that the
+back end makes of the mode, and cancel a request that it does not take.
+
+Take the mode that shows the most of the scene first. Two modes can be equally
+wide now, like 8160x4576 and 8160x6144, or the ones of 60 pictures a second.
+
+Report no size that is larger than what the sensor has.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ .../pipeline/exynos-becore/exynos-becore.cpp  | 111 ++++++++++++++----
+ 1 file changed, 89 insertions(+), 22 deletions(-)
+
+diff --git a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp b/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
+index f1de275c..edf8dd9d 100644
+--- a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
++++ b/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
+@@ -128,6 +128,10 @@ static constexpr int kLensMargin = 32;
+ 
+ /* The largest picture the back end makes in one go: wider ones it makes in halves */
+ constexpr Size kWholePictureSize{ 4160, 3120 };
++/* It makes them a multiple of this high, and takes up to three less for the shape */
++constexpr unsigned int kPictureHeightStep = 24;
++/* How many pixels of them it makes a second: 4160x3120 came at 94, not at 120 */
++constexpr double kPictureRate = 1.2e9;
+ /* The processed path's default raster; see generateConfiguration(). */
+ constexpr Size kDefaultOutputSize{ 4000, 3000 };
+ /* The largest default for a viewfinder or a recording; see generateConfiguration(). */
+@@ -244,7 +248,14 @@ public:
+ 	/* One of the sensor's modes, and the shortest frame it can take in it */
+ 	struct SensorMode {
+ 		Size size;
++		Size view;	/* what it reads of the pixel array */
+ 		utils::Duration minFrameDuration;
++
++		bool holds(const Size &stream) const;
++		unsigned int shows(const Size &stream) const
++		{
++			return view.boundedToAspectRatio(stream).width;
++		}
+ 	};
+ 	int probeModes();
+ 	const SensorMode *modeFor(const Size &size) const;
+@@ -914,7 +925,7 @@ int ExynosBECoreCameraData::probeModes()
+ 			continue;
+ 
+ 		const utils::Duration line = info.minLineLength * 1.0s / info.pixelRate;
+-		modes_.push_back({ size, info.minFrameLength * line });
++		modes_.push_back({ size, info.analogCrop.size(), info.minFrameLength * line });
+ 
+ 		LOG(ExynosBECore, Debug)
+ 			<< sensor_->model() << " " << size << " takes "
+@@ -932,9 +943,48 @@ utils::Duration ExynosBECoreCameraData::minFrameDuration() const
+ 				})->minFrameDuration;
+ }
+ 
++/*
++ * Whether the mode has all the pixels of a stream, once it is cropped to the
++ * stream's shape: 2016x1136 is as wide as 1920x1440, but has 1514x1136 for it.
++ *
++ * Of a mode up to half as wide as its largest picture the back end makes one no
++ * larger than the mode, as becore_chain_for_output() has it, and it does not
++ * start a stream that is. Of any other it makes its largest in that shape, for
++ * which a fast mode may leave it too little time.
++ */
++bool ExynosBECoreCameraData::SensorMode::holds(const Size &stream) const
++{
++	if (stream.isNull())
++		return true;
++
++	Size picture = size.boundedToAspectRatio(stream);
++
++	if (size.width <= kWholePictureSize.width / 2) {
++		const unsigned int most = picture.height - picture.height % kPictureHeightStep;
++		picture.height = most;
++
++		for (unsigned int i = 0; i < 4 && most > i * kPictureHeightStep; i++) {
++			const unsigned int lines = most - i * kPictureHeightStep;
++			if (lines * stream.width % stream.height ||
++			    lines * stream.width / stream.height % 4)
++				continue;
++			picture.height = lines;
++			break;
++		}
++
++		picture.width = (picture.height * stream.width + stream.height / 2) / stream.height & ~3;
++	} else {
++		const Size made = kWholePictureSize.boundedToAspectRatio(stream);
++		if (made.width * made.height > kPictureRate * minFrameDuration.get<std::ratio<1>>())
++			return false;
++	}
++
++	return stream.width <= picture.width && stream.height <= picture.height;
++}
++
+ /*
+  * How short a frame can be at a stream size: that of the fastest of the modes
+- * modeFor() may take for it, or of the default one when none is as wide.
++ * modeFor() may take for it, or of the default one when none holds it.
+  */
+ utils::Duration ExynosBECoreCameraData::minFrameDuration(const Size &size) const
+ {
+@@ -944,7 +994,7 @@ utils::Duration ExynosBECoreCameraData::minFrameDuration(const Size &size) const
+ 		return modeFor(size)->minFrameDuration;
+ 
+ 	for (const SensorMode &mode : modes_) {
+-		if (mode.size.width < size.width ||
++		if (!mode.holds(size) ||
+ 		    mode.size.width > defaultMode_->size.width)
+ 			continue;
+ 		if (!shortest || mode.minFrameDuration < shortest)
+@@ -954,12 +1004,12 @@ utils::Duration ExynosBECoreCameraData::minFrameDuration(const Size &size) const
+ 	return shortest ? shortest : defaultMode_->minFrameDuration;
+ }
+ 
+-/* The size of the widest mode */
++/* The size of the largest mode: two may be as wide as each other */
+ Size ExynosBECoreCameraData::largestMode() const
+ {
+ 	return std::max_element(modes_.begin(), modes_.end(),
+ 				[](const SensorMode &a, const SensorMode &b) {
+-					return a.size.width < b.size.width;
++					return a.size < b.size;
+ 				})->size;
+ }
+ 
+@@ -977,28 +1027,38 @@ Size ExynosBECoreCameraData::largestStream() const
+ /*
+  * The mode for a stream of a size, at the frame rate the owner was asked for.
+  *
+- * A stream wider than what the back end makes in one go takes the narrowest mode
+- * that is as wide, and the rate that has. No other stream takes a mode wider
+- * than the default one, which shows as much and is read out faster.
++ * A stream wider than what the back end makes in one go takes the smallest mode
++ * that fills it, unless a larger one shows more of the scene, and the rate that
++ * has. No other stream takes a mode wider than the default one, which shows as
++ * much and is read out faster.
+  *
+  * The default one, which reads the whole array, up to the rate cameras run at.
+- * Above it, of those fast enough the one that keeps the most width, and of
+- * those as wide the one closest to the stream's shape: rows the crop drops cost
+- * a frame as much as those it keeps. When none is fast enough, the fastest, if
+- * any is faster than the default. None is narrower than the stream: a rate is
+- * not worth a picture scaled up.
++ * Above it, of those fast enough the one that shows the most, of those that show
++ * as much the widest, and of those as wide the one closest to the stream's shape:
++ * rows the crop drops cost a frame as much as those it keeps. When none is fast
++ * enough, the fastest, if any is faster than the default. None has less than the
++ * stream's pixels: a rate is not worth a picture scaled up.
+  */
+ const ExynosBECoreCameraData::SensorMode *
+ ExynosBECoreCameraData::modeFor(const Size &size) const
+ {
+ 	const utils::Duration limit = owner_->minDuration_ * kFrameDurationMargin;
++	auto showsMore = [&](const SensorMode &a, const SensorMode &b) {
++		return a.shows(size) * kLensMargin > b.shows(size) * (kLensMargin + 1);
++	};
+ 
+ 	if (!rawActive_ && size.width > kWholePictureSize.width) {
+ 		const SensorMode *wide = nullptr;
+-		for (const SensorMode &mode : modes_)
+-			if (mode.size.width >= size.width &&
+-			    (!wide || mode.size.width < wide->size.width))
++		/* The smallest come first */
++		for (const SensorMode &mode : modes_) {
++			if (mode.size.width < size.width ||
++			    mode.size.height < size.height + kPictureHeightStep)
++				continue;
++			if (!wide || showsMore(mode, *wide))
+ 				wide = &mode;
++		}
++		if (!wide && modes_.back().size.width >= size.width)
++			wide = &modes_.back();
+ 
+ 		return wide ? wide : defaultMode_;
+ 	}
+@@ -1014,10 +1074,11 @@ ExynosBECoreCameraData::modeFor(const Size &size) const
+ 
+ 	const SensorMode *best = nullptr;
+ 	for (const SensorMode &mode : modes_) {
+-		if (mode.minFrameDuration > limit || mode.size.width < size.width ||
+-		    mode.size.width > defaultMode_->size.width)
++		if (mode.minFrameDuration > limit || !mode.holds(size) ||
++		    mode.size.width > defaultMode_->size.width ||
++		    (best && showsMore(*best, mode)))
+ 			continue;
+-		if (!best || mode.size.width > best->size.width ||
++		if (!best || showsMore(mode, *best) || mode.size.width > best->size.width ||
+ 		    (mode.size.width == best->size.width && mismatch(mode) < mismatch(*best)))
+ 			best = &mode;
+ 	}
+@@ -1026,7 +1087,7 @@ ExynosBECoreCameraData::modeFor(const Size &size) const
+ 
+ 	best = defaultMode_;
+ 	for (const SensorMode &mode : modes_)
+-		if (mode.size.width >= size.width &&
++		if (mode.holds(size) &&
+ 		    mode.size.width <= defaultMode_->size.width &&
+ 		    mode.minFrameDuration * kFrameDurationMargin < best->minFrameDuration)
+ 			best = &mode;
+@@ -1468,6 +1529,8 @@ void ExynosBECoreCameraData::queueImage(FrameInfo &info)
+ 			info.warpInput = nullptr;
+ 			availableWarp_.push_back(image);
+ 		}
++		/* Without it the application would wait for ever. This frees info */
++		cancelFrame(info.request);
+ 	}
+ }
+ 
+@@ -1976,6 +2039,12 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
+ 	 */
+ 	Size size = raw ? data->rawSize() : kDefaultOutputSize;
+ 
++	/* What one sensor has, not what it can be scaled up to */
++	const Size largest = data->lenses_.empty() ? data->largestMode()
++						   : data->shown_.load()->lensStream();
++	if (!raw && (size.width > largest.width || size.height > largest.height))
++		size = largest.boundedToAspectRatio(size).alignedDownTo(2, 2);
++
+ 	/*
+ 	 * A viewfinder or a recording needs a screen-sized stream, not the
+ 	 * full raster: handing an application twelve megabytes a frame to scale
+@@ -2009,8 +2078,6 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
+ 		ranges = { SizeRange{ size } };
+ 
+ 	if (!raw) {
+-		const Size largest = data->shown_.load()->lensStream();
+-
+ 		for (SizeRange &range : ranges)
+ 			range.max.boundTo(largest.alignedDownTo(range.hStep,
+ 								range.vStep));
