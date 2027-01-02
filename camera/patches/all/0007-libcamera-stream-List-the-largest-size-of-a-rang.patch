@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arjun Talekar <ETCHDEV@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 13:58:37 +0530
+Subject: [PATCH] libcamera: stream: List the largest size of a range
+
+PipeWire offers applications the sizes of this list and nothing else. It had no
+4:3 size above 3200x2400, so no application could take a picture with all
+pixels of a sensor of 12 or more megapixels.
+
+Add 4000x3000 and 8000x6000, and the largest size that the range has.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ src/libcamera/stream.cpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/libcamera/stream.cpp b/src/libcamera/stream.cpp
+index be0c80cb..d96e5ab6 100644
+--- a/src/libcamera/stream.cpp
++++ b/src/libcamera/stream.cpp
+@@ -122,7 +122,8 @@ std::vector<PixelFormat> StreamFormats::pixelformats() const
+  * directly.
+  *
+  * If the sizes are described as a range, a list of discrete sizes are computed
+- * from a list of common resolutions that fit inside the described range. When
++ * from a list of common resolutions that fit inside the described range, and the
++ * largest size of the range, as the full size of a sensor seldom is one. When
+  * computing the discrete list step values are considered but there are no
+  * guarantees that all sizes computed are supported.
+  *
+@@ -136,7 +137,7 @@ std::vector<Size> StreamFormats::sizes(const PixelFormat &pixelformat) const
+ 	 * from v4l2 documentation and source code as well as lists of
+ 	 * common frame sizes.
+ 	 */
+-	static const std::array<Size, 53> rangeDiscreteSizes = {
++	static const std::array<Size, 55> rangeDiscreteSizes = {
+ 		Size(160, 120),
+ 		Size(240, 160),
+ 		Size(320, 240),
+@@ -186,10 +187,12 @@ std::vector<Size> StreamFormats::sizes(const PixelFormat &pixelformat) const
+ 		Size(3840, 1600),
+ 		Size(3840, 2160),
+ 		Size(3840, 2400),
++		Size(4000, 3000),
+ 		Size(4096, 2160),
+ 		Size(5120, 2160),
+ 		Size(5120, 2880),
+ 		Size(7680, 4320),
++		Size(8000, 6000),
+ 	};
+ 	std::vector<Size> sizes;
+ 
+@@ -222,6 +225,9 @@ std::vector<Size> StreamFormats::sizes(const PixelFormat &pixelformat) const
+ 		for (const Size &size : rangeDiscreteSizes)
+ 			if (limit.contains(size))
+ 				sizes.push_back(size);
++
++		if (std::find(sizes.begin(), sizes.end(), limit.max) == sizes.end())
++			sizes.push_back(limit.max);
+ 	}
+ 
+ 	std::sort(sizes.begin(), sizes.end());
