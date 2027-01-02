@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arjun Talekar <ETCHDEV@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 11:22:14 +0530
+Subject: [PATCH] ipa: exynos-becore: awb: Give the colour temperature a
+ default
+
+Applications read it, and plasma-camera ends if it is not there.
+
+diff --git a/src/ipa/exynos-becore/algorithms/awb.cpp b/src/ipa/exynos-becore/algorithms/awb.cpp
+index fdfe543e..a22c6f6d 100644
+--- a/src/ipa/exynos-becore/algorithms/awb.cpp
++++ b/src/ipa/exynos-becore/algorithms/awb.cpp
+@@ -139,7 +139,8 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ 		ControlInfo(0.0f, EXYNOS_ISPFE_WB_GAIN_MAX / float(EXYNOS_ISPFE_WB_GAIN_ONE),
+ 			    1.0f);
+ 	context.ctrlMap[&controls::ColourTemperature] =
+-		ControlInfo(locus_.front().cct, locus_.back().cct);
++		ControlInfo(locus_.front().cct, locus_.back().cct,
++			    static_cast<int32_t>(startTemperature_));
+ 	context.ctrlMap[&controls::AwbEnable] = ControlInfo(false, true, true);
+ 
+ 	LOG(ExynosBECoreAwb, Info)

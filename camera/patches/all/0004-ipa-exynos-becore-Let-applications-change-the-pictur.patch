@@ -1,0 +1,702 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arjun Talekar <ETCHDEV@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 11:12:08 +0530
+Subject: [PATCH] ipa: exynos-becore: Let applications change the picture
+
+Brightness, contrast, gamma, saturation, sharpness, noise reduction, exposure
+value and the mode of the white balance. All of them only change values that
+the blocks are given anyway. The colour matrix was offered, but not used.
+
+diff --git a/src/ipa/exynos-becore/algorithms/agc.cpp b/src/ipa/exynos-becore/algorithms/agc.cpp
+index 16c00b49..2784df40 100644
+--- a/src/ipa/exynos-becore/algorithms/agc.cpp
++++ b/src/ipa/exynos-becore/algorithms/agc.cpp
+@@ -111,6 +111,7 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 	context.ctrlMap[&controls::ExposureTimeMode] =
+ 		ControlInfo(controls::ExposureTimeModeValues,
+ 			    controls::ExposureTimeModeAuto);
++	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-2.0f, 2.0f, 0.0f);
+ 	context.ctrlMap[&controls::AnalogueGainMode] =
+ 		ControlInfo(controls::AnalogueGainModeValues,
+ 			    controls::AnalogueGainModeAuto);
+@@ -236,6 +237,7 @@ int Agc::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 	state.agc.exposureMode = exposureModeHelpers().begin()->first;
+ 	state.agc.flickerMode = flickerMode_;
+ 	state.agc.flickerPeriod = flickerPeriod_;
++	state.agc.exposureValue = 0.0;
+ 	state.agc.autoExposure = true;
+ 	state.agc.autoGain = true;
+ 
+@@ -490,6 +492,10 @@ void Agc::queueRequest(IPAContext &context,
+ 		setFrameLimits(context, (*frameLimits)[0] * 1.0us,
+ 			       (*frameLimits)[1] * 1.0us);
+ 
++	const auto &exposureValue = controls.get(controls::ExposureValue);
++	if (exposureValue)
++		state.agc.exposureValue = std::clamp(*exposureValue, -2.0f, 2.0f);
++
+ 	const auto &metering = controls.get(controls::AeMeteringMode);
+ 	if (metering)
+ 		state.agc.meteringMode = *metering;
+@@ -622,6 +628,7 @@ void Agc::queueRequest(IPAContext &context,
+ 				context.configuration.sensor.maxGainCode);
+ 	}
+ 
++	frameContext.agc.exposureValue = state.agc.exposureValue;
+ 	frameContext.agc.meteringMode = state.agc.meteringMode;
+ 	frameContext.agc.constraintMode = state.agc.constraintMode;
+ 	frameContext.agc.exposureMode = state.agc.exposureMode;
+@@ -908,6 +915,12 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		frameContext.sensor.exposure;
+ 	double analogueGain = context.camHelper->gain(frameContext.sensor.gainCode);
+ 
++	/*
++	 * What the application wants it brighter or darker by. Not through the
++	 * luminance target, which the constraints overrule.
++	 */
++	double compensation = std::pow(2.0, frameContext.agc.exposureValue);
++
+ 	struct LuminanceTraits final : AgcMeanLuminance::Traits {
+ 		explicit LuminanceTraits(const Agc &agc) : agc_(agc) {}
+ 		double estimateLuminance(double gain) const override
+@@ -920,7 +933,7 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 	const AgcMeanLuminance::Result ev = calculateNewEv({
+ 		.traits = traits,
+ 		.yHist = hist,
+-		.effectiveExposureValue = exposureTime * analogueGain,
++		.effectiveExposureValue = exposureTime * analogueGain * compensation,
+ 		.constraintModeIndex = static_cast<uint32_t>(frameContext.agc.constraintMode),
+ 		.exposureModeIndex = static_cast<uint32_t>(frameContext.agc.exposureMode),
+ 	});
+@@ -1001,6 +1014,8 @@ void Agc::collectMetadata([[maybe_unused]] IPAContext &context,
+ 			  const IPAFrameContext &frameContext,
+ 			  ControlList &metadata)
+ {
++	metadata.set(controls::ExposureValue,
++		     static_cast<float>(frameContext.agc.exposureValue));
+ 	metadata.set(controls::ExposureTimeMode,
+ 		     frameContext.agc.autoExposure
+ 			     ? controls::ExposureTimeModeAuto
+diff --git a/src/ipa/exynos-becore/algorithms/awb.cpp b/src/ipa/exynos-becore/algorithms/awb.cpp
+index a22c6f6d..5193eeef 100644
+--- a/src/ipa/exynos-becore/algorithms/awb.cpp
++++ b/src/ipa/exynos-becore/algorithms/awb.cpp
+@@ -35,6 +35,8 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <limits>
++#include <map>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -69,6 +71,17 @@ uint32_t toQ12(double gain)
+ 	return clampQ12(gain * EXYNOS_ISPFE_WB_GAIN_ONE);
+ }
+ 
++/* The colour temperatures that each mode looks for the light in, in kelvin */
++const std::map<int32_t, std::pair<double, double>> kModes = {
++	{ controls::AwbModeAuto, { 0.0, std::numeric_limits<double>::max() } },
++	{ controls::AwbModeIncandescent, { 2500.0, 3000.0 } },
++	{ controls::AwbModeTungsten, { 3000.0, 3500.0 } },
++	{ controls::AwbModeFluorescent, { 4000.0, 4700.0 } },
++	{ controls::AwbModeIndoor, { 3000.0, 5000.0 } },
++	{ controls::AwbModeDaylight, { 5500.0, 6500.0 } },
++	{ controls::AwbModeCloudy, { 7000.0, 8600.0 } },
++};
++
+ } /* namespace */
+ 
+ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+@@ -143,6 +156,11 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ 			    static_cast<int32_t>(startTemperature_));
+ 	context.ctrlMap[&controls::AwbEnable] = ControlInfo(false, true, true);
+ 
++	std::vector<ControlValue> modes;
++	for (const auto &[mode, range] : kModes)
++		modes.emplace_back(mode);
++	context.ctrlMap[&controls::AwbMode] = ControlInfo(modes, controls::AwbModeAuto);
++
+ 	LOG(ExynosBECoreAwb, Info)
+ 		<< "Illuminant locus: " << locus_.size() << " points from "
+ 		<< locus_.front().cct << " to " << locus_.back().cct << " K, "
+@@ -265,6 +283,7 @@ int Awb::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 	 */
+ 	context.activeState.awb.manual = context.activeState.awb.automatic;
+ 	context.activeState.awb.autoEnabled = true;
++	context.activeState.awb.mode = controls::AwbModeAuto;
+ 
+ 	return 0;
+ }
+@@ -495,12 +514,16 @@ double Awb::priorAt(double bv, double cct) const
+  * on how many regions the grid has. That is upstream's arrangement too;
+  * `priorWeight` is the knob if a grid geometry ever makes it wrong.
+  */
+-double Awb::search(const std::vector<Chromaticity> &zones, double bv) const
++double Awb::search(const std::vector<Chromaticity> &zones, double bv,
++		   int32_t mode) const
+ {
+ 	constexpr unsigned int kSteps = 100;
+ 
+-	double warmest = 1e6 / locus_.front().cct;
+-	double coolest = 1e6 / locus_.back().cct;
++	const auto &range = kModes.at(mode);
++	const double lowest = std::max<double>(range.first, locus_.front().cct);
++	const double highest = std::min<double>(range.second, locus_.back().cct);
++	double warmest = 1e6 / lowest;
++	double coolest = 1e6 / highest;
+ 	double step = (warmest - coolest) / kSteps;
+ 	double best = 0.0;
+ 	unsigned int bestStep = 0;
+@@ -535,8 +558,7 @@ double Awb::search(const std::vector<Chromaticity> &zones, double bv) const
+ 
+ 	double mired = coolest + (bestStep + offset) * step;
+ 
+-	return std::clamp<double>(1e6 / mired, locus_.front().cct,
+-				  locus_.back().cct);
++	return std::clamp(1e6 / mired, lowest, highest);
+ }
+ 
+ /*
+@@ -567,7 +589,12 @@ void Awb::queueRequest(IPAContext &context,
+ 			<< (*enable ? "Auto" : "Manual") << " white balance";
+ 	}
+ 
++	const auto &mode = controls.get(controls::AwbMode);
++	if (mode && kModes.count(*mode))
++		awb.mode = *mode;
++
+ 	frameContext.awb.autoEnabled = awb.autoEnabled;
++	frameContext.awb.mode = awb.mode;
+ 
+ 	if (awb.autoEnabled)
+ 		return;
+@@ -709,7 +736,7 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 	 * something the search actually chose.
+ 	 */
+ 	double bv = brightnessValue(context);
+-	double cct = search(zones, bv);
++	double cct = search(zones, bv, context.activeState.awb.mode);
+ 	const WhiteBalanceGains wanted = gainsFor(cct);
+ 
+ 	/*
+@@ -788,6 +815,7 @@ void Awb::collectMetadata([[maybe_unused]] IPAContext &context,
+ 	};
+ 
+ 	metadata.set(controls::AwbEnable, frameContext.awb.autoEnabled);
++	metadata.set(controls::AwbMode, frameContext.awb.mode);
+ 	metadata.set(controls::ColourGains, gains);
+ 	metadata.set(controls::ColourTemperature,
+ 		     static_cast<int32_t>(std::lround(frameContext.awb.colourTemperature)));
+diff --git a/src/ipa/exynos-becore/algorithms/awb.h b/src/ipa/exynos-becore/algorithms/awb.h
+index 52e53560..afc7ed96 100644
+--- a/src/ipa/exynos-becore/algorithms/awb.h
++++ b/src/ipa/exynos-becore/algorithms/awb.h
+@@ -77,7 +77,8 @@ private:
+ 	bool votes(const Chromaticity &zone) const;
+ 	double colourError(const std::vector<Chromaticity> &zones, double cct) const;
+ 	double priorAt(double bv, double cct) const;
+-	double search(const std::vector<Chromaticity> &zones, double bv) const;
++	double search(const std::vector<Chromaticity> &zones, double bv,
++		      int32_t mode) const;
+ 
+ 	std::vector<Illuminant> locus_;
+ 	std::vector<Prior> priors_;
+diff --git a/src/ipa/exynos-becore/algorithms/byrdns.cpp b/src/ipa/exynos-becore/algorithms/byrdns.cpp
+index 1ee0a777..eee47f59 100644
+--- a/src/ipa/exynos-becore/algorithms/byrdns.cpp
++++ b/src/ipa/exynos-becore/algorithms/byrdns.cpp
+@@ -42,7 +42,11 @@ void ByrDns::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		return;
+ 
+ 	auto dns = params->backEnd->block<BECoreBlocks::ByrDns>();
+-	dns.setEnabled(true);
++	const bool wanted = frameContext.look.noiseReduction !=
++			    controls::draft::NoiseReductionModeOff;
++	dns.setEnabled(wanted);
++	if (!wanted)
++		return;
+ 
+ 	tree_.interpolate(position(context, frameContext), &dns->enable);
+ }
+diff --git a/src/ipa/exynos-becore/algorithms/ccm.cpp b/src/ipa/exynos-becore/algorithms/ccm.cpp
+index 3a71ca4e..55ab267f 100644
+--- a/src/ipa/exynos-becore/algorithms/ccm.cpp
++++ b/src/ipa/exynos-becore/algorithms/ccm.cpp
+@@ -375,10 +375,44 @@ int Ccm::configure(IPAContext &context,
+ 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+ 	context.activeState.ccm.matrix = override_.value_or(kIdentity);
++	context.activeState.ccm.manual.reset();
+ 
+ 	return 0;
+ }
+ 
++/*
++ * A matrix of the application, which libcamera allows while the white balance
++ * is manual. Awb comes before this in the tuning file, so that is known here.
++ */
++void Ccm::queueRequest(IPAContext &context,
++		       [[maybe_unused]] const uint32_t frame,
++		       IPAFrameContext &frameContext, const ControlList &controls)
++{
++	auto &manual = context.activeState.ccm.manual;
++	const auto &wanted = controls.get(controls::ColourCorrectionMatrix);
++
++	if (frameContext.awb.autoEnabled) {
++		manual.reset();
++	} else if (wanted) {
++		std::array<float, EXYNOS_BECORE_CCM_COEFFICIENTS> matrix;
++		std::copy(wanted->begin(), wanted->end(), matrix.begin());
++
++		/* The hardware takes none that tints grey */
++		bool neutral = true;
++		for (unsigned int row = 0; row < 3; row++)
++			neutral &= std::abs(matrix[row * 3] + matrix[row * 3 + 1] +
++					    matrix[row * 3 + 2] - 1.0f) < 0.01f;
++
++		if (neutral)
++			manual = encodeMatrix(matrix);
++		else
++			LOG(ExynosBECoreCcm, Warning)
++				<< "The rows of a colour matrix have to add up to one";
++	}
++
++	frameContext.ccm.manual = manual;
++}
++
+ /*
+  * This table's own encoding of the scene brightness, which `brightness.h`
+  * computes in stops: `(bv + 32) * 32` lifts the photographic range positive
+@@ -425,6 +459,8 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ {
+ 	if (override_)
+ 		context.activeState.ccm.matrix = *override_;
++	else if (frameContext.ccm.manual)
++		context.activeState.ccm.matrix = *frameContext.ccm.manual;
+ 	else
+ 		context.activeState.ccm.matrix =
+ 			select(encodedBrightness(context, frameContext),
+diff --git a/src/ipa/exynos-becore/algorithms/ccm.h b/src/ipa/exynos-becore/algorithms/ccm.h
+index 48581e21..63bce80a 100644
+--- a/src/ipa/exynos-becore/algorithms/ccm.h
++++ b/src/ipa/exynos-becore/algorithms/ccm.h
+@@ -46,6 +46,9 @@ public:
+ 
+ 	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext,
++			  const ControlList &controls) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     ExynosBECoreParams *params) override;
+diff --git a/src/ipa/exynos-becore/algorithms/clut.cpp b/src/ipa/exynos-becore/algorithms/clut.cpp
+index d855c62c..26edd376 100644
+--- a/src/ipa/exynos-becore/algorithms/clut.cpp
++++ b/src/ipa/exynos-becore/algorithms/clut.cpp
+@@ -29,6 +29,8 @@
+ 
+ #include <libcamera/base/log.h>
+ 
++#include <libcamera/control_ids.h>
++
+ #include "brightness.h"
+ 
+ namespace libcamera {
+@@ -171,7 +173,7 @@ Clut::Clut()
+ 	enabled_ = !getenv("EXYNOS_BECORE_CLUT_OFF");
+ }
+ 
+-int Clut::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++int Clut::init(IPAContext &context, const ValueNode &tuningData)
+ {
+ 	for (const auto &entry : tuningData["bands"].asList()) {
+ 		const ValueNode &range = entry["bv"];
+@@ -221,6 +223,9 @@ int Clut::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData
+ 		return -EINVAL;
+ 	}
+ 
++	if (enabled_)
++		context.ctrlMap[&controls::Saturation] = ControlInfo(0.0f, 2.0f, 1.0f);
++
+ 	unsigned int cells = 0;
+ 	for (const ClutBand &band : bands_)
+ 		cells += band.regions.size();
+@@ -257,6 +262,9 @@ void Clut::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		return a[node] + (b[node] - a[node]) * t;
+ 	};
+ 
++	/* What leaves the lattice is chroma, so this is all of it */
++	const double saturation = frameContext.look.saturation;
++
+ 	auto clut = params->backEnd->block<BECoreBlocks::Clut>();
+ 	clut.setEnabled(true);
+ 
+@@ -278,6 +286,11 @@ void Clut::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 			      - v) * bandWeight;
+ 		}
+ 
++		u = (u - EXYNOS_BECORE_CLUT_NEUTRAL) * saturation +
++		    EXYNOS_BECORE_CLUT_NEUTRAL;
++		v = (v - EXYNOS_BECORE_CLUT_NEUTRAL) * saturation +
++		    EXYNOS_BECORE_CLUT_NEUTRAL;
++
+ 		clut->lut_u[node] = std::clamp<int>(std::lround(u), 0,
+ 						    EXYNOS_BECORE_CLUT_MAX);
+ 		clut->lut_v[node] = std::clamp<int>(std::lround(v), 0,
+diff --git a/src/ipa/exynos-becore/algorithms/gamma.cpp b/src/ipa/exynos-becore/algorithms/gamma.cpp
+index ca7ca067..800f108d 100644
+--- a/src/ipa/exynos-becore/algorithms/gamma.cpp
++++ b/src/ipa/exynos-becore/algorithms/gamma.cpp
+@@ -21,8 +21,13 @@
+ 
+ #include "gamma.h"
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include <libcamera/base/log.h>
+ 
++#include <libcamera/control_ids.h>
++
+ namespace libcamera {
+ 
+ namespace ipa::exynos_becore {
+@@ -44,7 +49,7 @@ Gamma::Gamma()
+ 	backEndOnly_ = true;
+ }
+ 
+-int Gamma::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++int Gamma::init(IPAContext &context, const ValueNode &tuningData)
+ {
+ 	ToneCurve curve;
+ 
+@@ -86,6 +91,10 @@ int Gamma::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningDat
+ 
+ 	curve_ = curve;
+ 
++	context.ctrlMap[&controls::Brightness] = ControlInfo(-1.0f, 1.0f, 0.0f);
++	context.ctrlMap[&controls::Contrast] = ControlInfo(0.0f, 2.0f, 1.0f);
++	context.ctrlMap[&controls::Gamma] = ControlInfo(1.0f, 4.0f, 2.2f);
++
+ 	const auto &red = (*curve_)[0];
+ 	LOG(ExynosBECoreGamma, Info)
+ 		<< "Tone curve Q14: " << red[0] << " " << red[1] << " "
+@@ -104,7 +113,7 @@ int Gamma::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningDat
+  */
+ void Gamma::prepare([[maybe_unused]] IPAContext &context,
+ 		    [[maybe_unused]] const uint32_t frame,
+-		    [[maybe_unused]] IPAFrameContext &frameContext,
++		    IPAFrameContext &frameContext,
+ 		    ExynosBECoreParams *params)
+ {
+ 	if (!curve_)
+@@ -113,9 +122,28 @@ void Gamma::prepare([[maybe_unused]] IPAContext &context,
+ 	auto gamma = params->backEnd->block<BECoreBlocks::Gamma>();
+ 	gamma.setEnabled(true);
+ 
+-	for (unsigned int c = 0; c < EXYNOS_BECORE_GAMMA_CHANNELS; c++)
+-		for (unsigned int i = 0; i < EXYNOS_BECORE_GAMMA_POINTS; i++)
+-			gamma->curve[c][i] = (*curve_)[c][i];
++	const Look &look = frameContext.look;
++	const bool tuned = std::abs(look.gamma - 2.2) < 1e-3;
++	constexpr double kOne = EXYNOS_BECORE_GAMMA_ONE;
++	unsigned int input = 0;
++
++	for (unsigned int i = 0; i < EXYNOS_BECORE_GAMMA_POINTS; i++) {
++		const int limit = i == EXYNOS_BECORE_GAMMA_POINTS - 1
++				? EXYNOS_BECORE_GAMMA_ONE
++				: EXYNOS_BECORE_GAMMA_MAX;
++
++		for (unsigned int c = 0; c < EXYNOS_BECORE_GAMMA_CHANNELS; c++) {
++			double value = tuned ? (*curve_)[c][i] / kOne
++					     : std::pow(input / kOne, 1.0 / look.gamma);
++
++			value = (value - 0.5) * look.contrast + 0.5 + look.brightness;
++			gamma->curve[c][i] = std::clamp<int>(std::lround(value * kOne),
++							     0, limit);
++		}
++
++		/* The grid the hardware samples the curve on */
++		input += i < 8 ? 32 : i < 20 ? 64 : i < 28 ? 128 : i < 44 ? 256 : 512;
++	}
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Gamma, "Gamma")
+diff --git a/src/ipa/exynos-becore/algorithms/sharpen.cpp b/src/ipa/exynos-becore/algorithms/sharpen.cpp
+index 110fec56..e46cf4d7 100644
+--- a/src/ipa/exynos-becore/algorithms/sharpen.cpp
++++ b/src/ipa/exynos-becore/algorithms/sharpen.cpp
+@@ -30,8 +30,12 @@
+ 
+ #include "sharpen.h"
+ 
++#include <cmath>
++
+ #include <libcamera/base/log.h>
+ 
++#include <libcamera/control_ids.h>
++
+ namespace libcamera {
+ 
+ namespace ipa::exynos_becore {
+@@ -43,6 +47,18 @@ Sharpen::Sharpen()
+ {
+ }
+ 
++int Sharpen::init(IPAContext &context, const ValueNode &tuningData)
++{
++	int ret = TreeAlgorithm::init(context, tuningData);
++	if (ret)
++		return ret;
++
++	if (active())
++		context.ctrlMap[&controls::Sharpness] = ControlInfo(0.0f, 4.0f, 1.0f);
++
++	return 0;
++}
++
+ /*
+  * Sent with every buffer, because a parameters buffer describes the frame it
+  * belongs to and the gain it is interpolated at moves.
+@@ -54,10 +70,24 @@ void Sharpen::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame
+ 		return;
+ 
+ 	auto sharpen = params->backEnd->block<BECoreBlocks::Sharpen>();
+-	sharpen.setEnabled(true);
++	const double sharpness = frameContext.look.sharpness;
++
++	/* Without the block's tuning the driver passes the picture by */
++	sharpen.setEnabled(sharpness > 0.0);
++	if (sharpness <= 0.0)
++		return;
+ 
+ 	tree_.interpolate(position(context, frameContext),
+ 			  &sharpen->enable_low_power);
++
++	/* The gain each band is given at each luma. Past its field it saturates */
++	for (__s32 *lut : { sharpen->medium_edge_sharp_power_gain_lut,
++			    sharpen->narrow_edge_sharp_power_gain_lut,
++			    sharpen->medium_texture_sharp_power_gain_lut,
++			    sharpen->narrow_texture_sharp_power_gain_lut,
++			    sharpen->texture_gf_sharp_power_gain_lut })
++		for (unsigned int i = 0; i < EXYNOS_BECORE_SHARPEN_GAIN_LUT; i++)
++			lut[i] = std::lround(lut[i] * sharpness);
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Sharpen, "Sharpen")
+diff --git a/src/ipa/exynos-becore/algorithms/sharpen.h b/src/ipa/exynos-becore/algorithms/sharpen.h
+index 193d3be6..f7883ec2 100644
+--- a/src/ipa/exynos-becore/algorithms/sharpen.h
++++ b/src/ipa/exynos-becore/algorithms/sharpen.h
+@@ -28,6 +28,7 @@ public:
+ 	Sharpen();
+ 	~Sharpen() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     ExynosBECoreParams *params) override;
+diff --git a/src/ipa/exynos-becore/algorithms/yuvnr.cpp b/src/ipa/exynos-becore/algorithms/yuvnr.cpp
+index 73277842..8b0b5fdb 100644
+--- a/src/ipa/exynos-becore/algorithms/yuvnr.cpp
++++ b/src/ipa/exynos-becore/algorithms/yuvnr.cpp
+@@ -27,6 +27,10 @@
+ 
+ #include "yuvnr.h"
+ 
++#include <array>
++
++#include <libcamera/control_ids.h>
++
+ namespace libcamera {
+ 
+ namespace ipa::exynos_becore {
+@@ -38,6 +42,25 @@ Yuvnr::Yuvnr()
+ {
+ }
+ 
++/* With this block goes the choice of an application: noise reduction or none */
++int Yuvnr::init(IPAContext &context, const ValueNode &tuningData)
++{
++	static const std::array<ControlValue, 2> kModes = {
++		ControlValue(controls::draft::NoiseReductionModeOff),
++		ControlValue(controls::draft::NoiseReductionModeHighQuality),
++	};
++
++	int ret = TreeAlgorithm::init(context, tuningData);
++	if (ret)
++		return ret;
++
++	if (active())
++		context.ctrlMap[&controls::draft::NoiseReductionMode] =
++			ControlInfo(kModes, controls::draft::NoiseReductionModeHighQuality);
++
++	return 0;
++}
++
+ void Yuvnr::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		    IPAFrameContext &frameContext, ExynosBECoreParams *params)
+ {
+@@ -45,7 +68,11 @@ void Yuvnr::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		return;
+ 
+ 	auto yuvnr = params->backEnd->block<BECoreBlocks::Yuvnr>();
+-	yuvnr.setEnabled(true);
++	const bool wanted = frameContext.look.noiseReduction !=
++			    controls::draft::NoiseReductionModeOff;
++	yuvnr.setEnabled(wanted);
++	if (!wanted)
++		return;
+ 
+ 	tree_.interpolate(position(context, frameContext), &yuvnr->enable);
+ }
+diff --git a/src/ipa/exynos-becore/algorithms/yuvnr.h b/src/ipa/exynos-becore/algorithms/yuvnr.h
+index e5e1039c..269c76de 100644
+--- a/src/ipa/exynos-becore/algorithms/yuvnr.h
++++ b/src/ipa/exynos-becore/algorithms/yuvnr.h
+@@ -28,6 +28,7 @@ public:
+ 	Yuvnr();
+ 	~Yuvnr() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     ExynosBECoreParams *params) override;
+diff --git a/src/ipa/exynos-becore/exynos-becore.cpp b/src/ipa/exynos-becore/exynos-becore.cpp
+index b0f42423..59a89c8c 100644
+--- a/src/ipa/exynos-becore/exynos-becore.cpp
++++ b/src/ipa/exynos-becore/exynos-becore.cpp
+@@ -436,6 +436,7 @@ int IPAExynosBECore::configure(const IPAConfigInfo &configInfo,
+ 	loopInterval_ = std::max<unsigned int>(
+ 		1, std::lround(kLoopPeriod / (configInfo.minFrameDuration * 1.0us)));
+ 	composedCrop_.reset();
++	context_.activeState.look = {};
+ 
+ 	for (const auto &a : algorithms()) {
+ 		Algorithm *algo = static_cast<Algorithm *>(a.get());
+@@ -495,6 +496,25 @@ void IPAExynosBECore::queueRequest(uint32_t request, const ControlList &controls
+ 	}
+ 	frameContext.zoom.scalerCrop = context_.activeState.zoom.scalerCrop;
+ 
++	/* Only what an algorithm registered, as a tuning file may leave it out */
++	Look &look = context_.activeState.look;
++	auto take = [&](const auto &control, auto &value) {
++		const auto wanted = controls.get(control);
++		const auto info = context_.ctrlMap.find(&control);
++
++		if (wanted && info != context_.ctrlMap.end())
++			value = std::clamp(*wanted,
++					   info->second.min().template get<std::decay_t<decltype(*wanted)>>(),
++					   info->second.max().template get<std::decay_t<decltype(*wanted)>>());
++	};
++	take(controls::Brightness, look.brightness);
++	take(controls::Contrast, look.contrast);
++	take(controls::Gamma, look.gamma);
++	take(controls::Saturation, look.saturation);
++	take(controls::Sharpness, look.sharpness);
++	take(controls::draft::NoiseReductionMode, look.noiseReduction);
++	frameContext.look = look;
++
+ 	for (const auto &a : algorithms()) {
+ 		Algorithm *algo = static_cast<Algorithm *>(a.get());
+ 
+@@ -680,6 +700,17 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
+ 	ControlList metadata(controls::controls);
+ 	if (haveBackEnd)
+ 		metadata.set(controls::ScalerCrop, frameContext.zoom.scalerCrop);
++	auto report = [&](const auto &control, auto value) {
++		if (haveBackEnd && context_.ctrlMap.count(&control))
++			metadata.set(control, value);
++	};
++	const Look &look = frameContext.look;
++	report(controls::Brightness, static_cast<float>(look.brightness));
++	report(controls::Contrast, static_cast<float>(look.contrast));
++	report(controls::Gamma, static_cast<float>(look.gamma));
++	report(controls::Saturation, static_cast<float>(look.saturation));
++	report(controls::Sharpness, static_cast<float>(look.sharpness));
++	report(controls::draft::NoiseReductionMode, look.noiseReduction);
+ 	for (const auto &a : algorithms()) {
+ 		Algorithm *algo = static_cast<Algorithm *>(a.get());
+ 
+diff --git a/src/ipa/exynos-becore/ipa_context.h b/src/ipa/exynos-becore/ipa_context.h
+index e6332092..200228ed 100644
+--- a/src/ipa/exynos-becore/ipa_context.h
++++ b/src/ipa/exynos-becore/ipa_context.h
+@@ -17,6 +17,7 @@
+ 
+ #include <libcamera/base/utils.h>
+ 
++#include <libcamera/control_ids.h>
+ #include <libcamera/controls.h>
+ #include <libcamera/geometry.h>
+ 
+@@ -110,6 +111,16 @@ struct IPASessionConfiguration {
+ 	bool raw;
+ };
+ 
++/* How an application wants the picture to look. As it starts: as it is tuned */
++struct Look {
++	double brightness = 0.0;
++	double contrast = 1.0;
++	double gamma = 2.2;
++	double saturation = 1.0;
++	double sharpness = 1.0;
++	int32_t noiseReduction = controls::draft::NoiseReductionModeHighQuality;
++};
++
+ /*
+  * What the loops currently believe, carried between frames. An algorithm reads
+  * this to start from where it left off and writes it so the next frame does
+@@ -151,6 +162,7 @@ struct IPAActiveState {
+ 		utils::Duration flickerPeriod;
+ 		bool autoExposure;
+ 		bool autoGain;
++		double exposureValue;
+ 	} agc;
+ 
+ 	/*
+@@ -167,12 +179,18 @@ struct IPAActiveState {
+ 			double colourTemperature;
+ 		} automatic, manual;
+ 		bool autoEnabled;
++		int32_t mode;
+ 	} awb;
+ 
+ 	struct {
+ 		Matrix matrix;
++		/* What an application set while the white balance is manual */
++		std::optional<Matrix> manual;
+ 	} ccm;
+ 
++	/* How an application wants the picture to look */
++	Look look;
++
+ 	/*
+ 	 * Where the focus lens is to be driven, in the actuator's own codes,
+ 	 * and unset until something has decided. Unset is not the same as the
+@@ -216,18 +234,23 @@ struct IPAFrameContext : public FrameContext {
+ 		utils::Duration flickerPeriod;
+ 		bool autoExposure;
+ 		bool autoGain;
++		double exposureValue;
+ 	} agc;
+ 
+ 	struct {
+ 		WhiteBalanceGains gains;
+ 		double colourTemperature;
+ 		bool autoEnabled;
++		int32_t mode;
+ 	} awb;
+ 
+ 	struct {
+ 		Matrix matrix;
++		std::optional<Matrix> manual;
+ 	} ccm;
+ 
++	Look look;
++
+ 	struct {
+ 		std::optional<int32_t> position;
+ 		int32_t mode;

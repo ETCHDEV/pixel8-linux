@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Trijal Saha <97483939+Trijal08@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 10:58:53 +0530
+Subject: [PATCH] libcamera: v4l2_videodevice: Add a function to set the time
+ per frame
+
+Drivers that choose their clock by the frame rate need to be told.
+
+[Arjun: one piece out of several commits, the whole history is in
+https://github.com/Trijal08/libcamera]
+
+diff --git a/include/libcamera/internal/v4l2_videodevice.h b/include/libcamera/internal/v4l2_videodevice.h
+index f63d7487..f5e43e85 100644
+--- a/include/libcamera/internal/v4l2_videodevice.h
++++ b/include/libcamera/internal/v4l2_videodevice.h
+@@ -211,6 +211,8 @@ public:
+ 	int getSelection(unsigned int target, Rectangle *rect);
+ 	int setSelection(unsigned int target, Rectangle *rect);
+ 
++	int setFrameDuration(utils::Duration duration);
++
+ 	int allocateBuffers(unsigned int count,
+ 			    std::vector<std::unique_ptr<FrameBuffer>> *buffers);
+ 	int exportBuffers(unsigned int count,
+diff --git a/src/libcamera/v4l2_videodevice.cpp b/src/libcamera/v4l2_videodevice.cpp
+index 41dc5d0f..52587fff 100644
+--- a/src/libcamera/v4l2_videodevice.cpp
++++ b/src/libcamera/v4l2_videodevice.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <fcntl.h>
+ #include <sstream>
+ #include <string.h>
+@@ -1307,6 +1308,26 @@ int V4L2VideoDevice::setSelection(unsigned int target, Rectangle *rect)
+ 	return 0;
+ }
+ 
++/**
++ * \brief Set the time per frame
++ * \param[in] duration The shortest time between two frames
++ *
++ * \return 0 on success or a negative error code otherwise
++ */
++int V4L2VideoDevice::setFrameDuration(utils::Duration duration)
++{
++	struct v4l2_streamparm parm = {};
++
++	parm.type = bufferType_;
++	v4l2_fract &interval = V4L2_TYPE_IS_OUTPUT(bufferType_)
++				     ? parm.parm.output.timeperframe
++				     : parm.parm.capture.timeperframe;
++	interval.numerator = std::lround(duration.get<std::micro>());
++	interval.denominator = 1000000;
++
++	return ioctl(VIDIOC_S_PARM, &parm);
++}
++
+ int V4L2VideoDevice::requestBuffers(unsigned int count,
+ 				    enum v4l2_memory memoryType)
+ {

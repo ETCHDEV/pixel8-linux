@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Trijal Saha <97483939+Trijal08@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 10:58:53 +0530
+Subject: [PATCH] libcamera: converter: Add lens distortion correction on the
+ Samsung GDC
+
+Build the converter with which the Exynos BE-core pipeline handler corrects
+the distortion of a lens.
+
+[Arjun: one piece out of several commits, the whole history is in
+https://github.com/Trijal08/libcamera]
+
+diff --git a/include/libcamera/internal/converter/meson.build b/include/libcamera/internal/converter/meson.build
+index 128c644c..c63ee138 100644
+--- a/include/libcamera/internal/converter/meson.build
++++ b/include/libcamera/internal/converter/meson.build
+@@ -3,5 +3,6 @@
+ libcamera_internal_headers += files([
+     'converter_dw100.h',
+     'converter_dw100_vertexmap.h',
++    'converter_exynos_gdc.h',
+     'converter_v4l2_m2m.h',
+ ])
+diff --git a/include/linux/v4l2-controls.h b/include/linux/v4l2-controls.h
+index 25914de2..985fd87f 100644
+--- a/include/linux/v4l2-controls.h
++++ b/include/linux/v4l2-controls.h
+@@ -230,6 +230,12 @@ enum v4l2_colorfx {
+  */
+ #define V4L2_CID_USER_RKISP1_BASE		(V4L2_CID_USER_BASE + 0x1220)
+ 
++/*
++ * The base for Samsung GDC driver controls.
++ * We reserve 16 controls for this driver.
++ */
++#define V4L2_CID_USER_EXYNOS_GDC_BASE		(V4L2_CID_USER_BASE + 0x1260)
++
+ /* MPEG-class control IDs */
+ /* The MPEG controls are applicable to all codec controls
+  * and the 'MPEG' part of the define is historical */
+diff --git a/src/libcamera/converter/meson.build b/src/libcamera/converter/meson.build
+index 48f27cad..87c21c54 100644
+--- a/src/libcamera/converter/meson.build
++++ b/src/libcamera/converter/meson.build
+@@ -3,5 +3,6 @@
+ libcamera_internal_sources += files([
+         'converter_dw100.cpp',
+         'converter_dw100_vertexmap.cpp',
++        'converter_exynos_gdc.cpp',
+         'converter_v4l2_m2m.cpp'
+ ])

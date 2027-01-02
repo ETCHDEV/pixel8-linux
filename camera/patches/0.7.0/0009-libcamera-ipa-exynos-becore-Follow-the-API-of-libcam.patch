@@ -1,0 +1,1064 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arjun Talekar <ETCHDEV@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 11:34:10 +0530
+Subject: [PATCH] libcamera, ipa: exynos-becore: Follow the API of libcamera
+ 0.7.0
+
+Older names, and the older interfaces of AgcMeanLuminance and the IPA modules.
+
+diff --git a/include/libcamera/internal/converter/converter_exynos_gdc.h b/include/libcamera/internal/converter/converter_exynos_gdc.h
+index 62e38e2d..aaae36e9 100644
+--- a/include/libcamera/internal/converter/converter_exynos_gdc.h
++++ b/include/libcamera/internal/converter/converter_exynos_gdc.h
+@@ -40,7 +40,14 @@ public:
+ 		std::array<double, 5> coefficients;
+ 		Size array;
+ 
+-		bool operator==(const Lens &other) const = default;
++		bool operator==(const Lens &other) const
++		{
++			return focalLength == other.focalLength &&
++			       centre[0] == other.centre[0] &&
++			       centre[1] == other.centre[1] &&
++			       coefficients == other.coefficients &&
++			       array == other.array;
++		}
+ 	};
+ 
+ 	static std::unique_ptr<ConverterExynosGDC> create(DeviceEnumerator *enumerator);
+@@ -75,7 +82,11 @@ private:
+ 		Rectangle crop;
+ 		Transform transform;
+ 
+-		bool operator==(const Warp &other) const = default;
++		bool operator==(const Warp &other) const
++		{
++			return lens == other.lens && crop == other.crop &&
++			       transform == other.transform;
++		}
+ 	};
+ 	std::optional<Warp> warp_;
+ };
+diff --git a/src/ipa/exynos-becore/algorithms/af.cpp b/src/ipa/exynos-becore/algorithms/af.cpp
+index b895fcc9..ecdc783e 100644
+--- a/src/ipa/exynos-becore/algorithms/af.cpp
++++ b/src/ipa/exynos-becore/algorithms/af.cpp
+@@ -128,7 +128,7 @@ constexpr unsigned int kSceneChangeFrames = 10;
+ 
+ } /* namespace */
+ 
+-int Af::init(IPAContext &context, const ValueNode &tuningData)
++int Af::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	defaultSlope_ = tuningData["slope"].get<double>(kDefaultSlope);
+ 	focusedPhase_ = tuningData["focusedPhase"].get<double>(kFocusedPhase);
+diff --git a/src/ipa/exynos-becore/algorithms/af.h b/src/ipa/exynos-becore/algorithms/af.h
+index 70d75b54..96e969b6 100644
+--- a/src/ipa/exynos-becore/algorithms/af.h
++++ b/src/ipa/exynos-becore/algorithms/af.h
+@@ -26,7 +26,7 @@ public:
+ 	Af() = default;
+ 	~Af() = default;
+ 
+-	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void queueRequest(IPAContext &context, const uint32_t frame,
+ 			  IPAFrameContext &frameContext,
+diff --git a/src/ipa/exynos-becore/algorithms/agc.cpp b/src/ipa/exynos-becore/algorithms/agc.cpp
+index 2784df40..13a53ec2 100644
+--- a/src/ipa/exynos-becore/algorithms/agc.cpp
++++ b/src/ipa/exynos-becore/algorithms/agc.cpp
+@@ -24,7 +24,7 @@
+ #include <stdlib.h>
+ 
+ #include <libcamera/base/log.h>
+-#include <span>
++#include <libcamera/base/span.h>
+ #include <libcamera/base/utils.h>
+ 
+ #include <libcamera/control_ids.h>
+@@ -55,7 +55,7 @@ constexpr utils::Duration kMaxFlickerPeriod = 1000000us;
+ 
+ } /* namespace */
+ 
+-int Agc::init(IPAContext &context, const ValueNode &tuningData)
++int Agc::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	int ret = parseTuningData(tuningData);
+ 	if (ret)
+@@ -99,7 +99,7 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 		return -EINVAL;
+ 	}
+ 
+-	mode_ = tuningData["meteringMode"].get<int32_t>(controls::AeMeteringModeMatrix);
++	mode_ = tuningData["meteringMode"].get<int32_t>(controls::MeteringMatrix);
+ 	context.ctrlMap[&controls::AeMeteringMode] =
+ 		ControlInfo(controls::AeMeteringModeValues, mode_);
+ 	/*
+@@ -116,15 +116,15 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 		ControlInfo(controls::AnalogueGainModeValues,
+ 			    controls::AnalogueGainModeAuto);
+ 
+-	flickerMode_ = tuningData["flickerMode"].get<int32_t>(controls::AeFlickerModeOff);
++	flickerMode_ = tuningData["flickerMode"].get<int32_t>(controls::FlickerOff);
+ 	flickerPeriod_ = tuningData["flickerPeriod"].get<uint32_t>(kDefaultFlickerPeriod)
+ 		       * 1.0us;
+-	if (flickerMode_ != controls::AeFlickerModeOff &&
+-	    flickerMode_ != controls::AeFlickerModeManual) {
++	if (flickerMode_ != controls::FlickerOff &&
++	    flickerMode_ != controls::FlickerManual) {
+ 		LOG(ExynosBECoreAgc, Warning)
+ 			<< "Flicker mode " << flickerMode_
+ 			<< " is not one this IPA implements; starting off";
+-		flickerMode_ = controls::AeFlickerModeOff;
++		flickerMode_ = controls::FlickerOff;
+ 	}
+ 
+ 	/*
+@@ -137,27 +137,19 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 	 * quietly doing nothing would be worse than not advertising it.
+ 	 */
+ 	static const std::array<int32_t, 2> kFlickerModes = {
+-		controls::AeFlickerModeOff, controls::AeFlickerModeManual,
++		controls::FlickerOff, controls::FlickerManual,
+ 	};
+ 	static const std::array<ControlValue, kFlickerModes.size()> kFlickerValues = {
+ 		ControlValue(kFlickerModes[0]), ControlValue(kFlickerModes[1]),
+ 	};
+ 	context.ctrlMap[&controls::AeFlickerMode] =
+-		ControlInfo(std::span<const ControlValue>(kFlickerValues), flickerMode_);
++		ControlInfo(Span<const ControlValue>(kFlickerValues), flickerMode_);
+ 	context.ctrlMap[&controls::AeFlickerPeriod] =
+ 		ControlInfo(static_cast<int32_t>(kMinFlickerPeriod / 1.0us),
+ 			    static_cast<int32_t>(kMaxFlickerPeriod / 1.0us),
+ 			    static_cast<int32_t>(flickerPeriod_ / 1.0us));
+ 
+-	std::vector<ControlValue> constraints;
+-	for (const auto &[id, constraint] : constraintModes())
+-		constraints.emplace_back(id);
+-	context.ctrlMap[&controls::AeConstraintMode] = ControlInfo(constraints);
+-
+-	std::vector<ControlValue> exposures;
+-	for (const auto &[id, helper] : exposureModeHelpers())
+-		exposures.emplace_back(id);
+-	context.ctrlMap[&controls::AeExposureMode] = ControlInfo(exposures);
++	context.ctrlMap.merge(controls());
+ 
+ 	return 0;
+ }
+@@ -199,6 +191,7 @@ int Agc::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 
+ 	AgcMeanLuminance::configure(config.sensor.lineDuration,
+ 				    context.camHelper.get());
++	resetFrameCount();
+ 	state.agc.exposure = 0;
+ 	setFrameLimits(context, configInfo.minFrameDuration * 1.0us,
+ 		       configInfo.maxFrameDuration * 1.0us);
+@@ -300,7 +293,7 @@ void Agc::buildWeights(unsigned int rows, unsigned int columns) const
+ 			double w;
+ 
+ 			switch (mode_) {
+-			case controls::AeMeteringModeCentreWeighted:
++			case controls::MeteringCentreWeighted:
+ 				/*
+ 				 * Unity at the centre falling to a fifth at the
+ 				 * corners, smoothly. A cosine rather than a
+@@ -311,7 +304,7 @@ void Agc::buildWeights(unsigned int rows, unsigned int columns) const
+ 				w = 0.2 + 0.8 * (1.0 + std::cos(std::min(r, 1.0) * M_PI)) / 2.0;
+ 				break;
+ 
+-			case controls::AeMeteringModeSpot:
++			case controls::MeteringSpot:
+ 				/*
+ 				 * The middle sixth of the frame's diagonal, and
+ 				 * nothing outside it. A hard edge is what a spot
+@@ -559,8 +552,8 @@ void Agc::queueRequest(IPAContext &context,
+ 
+ 	const auto &flicker = controls.get(controls::AeFlickerMode);
+ 	if (flicker) {
+-		if (*flicker == controls::AeFlickerModeOff ||
+-		    *flicker == controls::AeFlickerModeManual)
++		if (*flicker == controls::FlickerOff ||
++		    *flicker == controls::FlickerManual)
+ 			state.agc.flickerMode = *flicker;
+ 		else
+ 			LOG(ExynosBECoreAgc, Warning)
+@@ -670,7 +663,7 @@ utils::Duration Agc::flickerFloor(IPAContext &context,
+ {
+ 	const IPASessionConfiguration &config = context.configuration;
+ 
+-	if (frameContext.agc.flickerMode != controls::AeFlickerModeManual ||
++	if (frameContext.agc.flickerMode != controls::FlickerManual ||
+ 	    !frameContext.agc.flickerPeriod)
+ 		return exposureTime;
+ 
+@@ -854,7 +847,7 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 	if (blackLevel) {
+ 		int32_t level = *blackLevel;
+ 		metadata.set(controls::SensorBlackLevels,
+-			     std::span<const int32_t, 4>({ level, level, level, level }));
++			     Span<const int32_t, 4>({ level, level, level, level }));
+ 	}
+ 
+ 	if (!enabled_)
+@@ -887,7 +880,7 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 	unsigned int bins = std::min<unsigned int>(1U << (h.bins_log2 & 0x1f),
+ 						   EXYNOS_ISPFE_HISTOGRAM_BINS);
+ 
+-	Histogram hist(std::span<const uint32_t>(h.bins[EXYNOS_ISPFE_HISTOGRAM_LUMA],
++	Histogram hist(Span<const uint32_t>(h.bins[EXYNOS_ISPFE_HISTOGRAM_LUMA],
+ 					    bins));
+ 
+ 	/*
+@@ -921,26 +914,10 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 	 */
+ 	double compensation = std::pow(2.0, frameContext.agc.exposureValue);
+ 
+-	struct LuminanceTraits final : AgcMeanLuminance::Traits {
+-		explicit LuminanceTraits(const Agc &agc) : agc_(agc) {}
+-		double estimateLuminance(double gain) const override
+-		{
+-			return agc_.estimateLuminance(gain);
+-		}
+-		const Agc &agc_;
+-	} traits(*this);
+-
+-	const AgcMeanLuminance::Result ev = calculateNewEv({
+-		.traits = traits,
+-		.yHist = hist,
+-		.effectiveExposureValue = exposureTime * analogueGain * compensation,
+-		.constraintModeIndex = static_cast<uint32_t>(frameContext.agc.constraintMode),
+-		.exposureModeIndex = static_cast<uint32_t>(frameContext.agc.exposureMode),
+-	});
+-	utils::Duration newExposureTime = ev.exposureTime;
+-	double aGain = ev.analogueGain;
+-	double qGain = ev.quantizationGain;
+-	double dGain = ev.digitalGain;
++	auto [newExposureTime, aGain, qGain, dGain] =
++		calculateNewEv(frameContext.agc.constraintMode,
++			       frameContext.agc.exposureMode, hist,
++			       exposureTime * analogueGain * compensation);
+ 
+ 	/*
+ 	 * After the split rather than inside it: the exposure mode decides how
+diff --git a/src/ipa/exynos-becore/algorithms/agc.h b/src/ipa/exynos-becore/algorithms/agc.h
+index 0f1ffa73..523eb132 100644
+--- a/src/ipa/exynos-becore/algorithms/agc.h
++++ b/src/ipa/exynos-becore/algorithms/agc.h
+@@ -30,7 +30,7 @@ public:
+ 	Agc() = default;
+ 	~Agc() = default;
+ 
+-	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void queueRequest(IPAContext &context, const uint32_t frame,
+ 			  IPAFrameContext &frameContext,
+@@ -47,7 +47,7 @@ public:
+ 			     ControlList &metadata) override;
+ 
+ private:
+-	double estimateLuminance(const double gain) const;
++	double estimateLuminance(const double gain) const override;
+ 
+ 	bool meter(const exynos_ispfe_stats_ae &ae);
+ 	void buildWeights(unsigned int rows, unsigned int columns) const;
+@@ -77,7 +77,7 @@ private:
+ 				     utils::Duration exposureTime,
+ 				     double &analogueGain) const;
+ 
+-	int32_t mode_ = controls::AeMeteringModeMatrix;
++	int32_t mode_ = controls::MeteringMatrix;
+ 	double fullScale_ = 32727.0;
+ 	bool enabled_ = true;
+ 
+@@ -97,7 +97,7 @@ private:
+ 	 * is a property of where the phone is rather than of the sensor -- so
+ 	 * the default is FlickerOff and an application that knows says so.
+ 	 */
+-	int32_t flickerMode_ = controls::AeFlickerModeOff;
++	int32_t flickerMode_ = controls::FlickerOff;
+ 	utils::Duration flickerPeriod_;
+ };
+ 
+diff --git a/src/ipa/exynos-becore/algorithms/awb.cpp b/src/ipa/exynos-becore/algorithms/awb.cpp
+index 5193eeef..b136fea1 100644
+--- a/src/ipa/exynos-becore/algorithms/awb.cpp
++++ b/src/ipa/exynos-becore/algorithms/awb.cpp
+@@ -73,18 +73,18 @@ uint32_t toQ12(double gain)
+ 
+ /* The colour temperatures that each mode looks for the light in, in kelvin */
+ const std::map<int32_t, std::pair<double, double>> kModes = {
+-	{ controls::AwbModeAuto, { 0.0, std::numeric_limits<double>::max() } },
+-	{ controls::AwbModeIncandescent, { 2500.0, 3000.0 } },
+-	{ controls::AwbModeTungsten, { 3000.0, 3500.0 } },
+-	{ controls::AwbModeFluorescent, { 4000.0, 4700.0 } },
+-	{ controls::AwbModeIndoor, { 3000.0, 5000.0 } },
+-	{ controls::AwbModeDaylight, { 5500.0, 6500.0 } },
+-	{ controls::AwbModeCloudy, { 7000.0, 8600.0 } },
++	{ controls::AwbAuto, { 0.0, std::numeric_limits<double>::max() } },
++	{ controls::AwbIncandescent, { 2500.0, 3000.0 } },
++	{ controls::AwbTungsten, { 3000.0, 3500.0 } },
++	{ controls::AwbFluorescent, { 4000.0, 4700.0 } },
++	{ controls::AwbIndoor, { 3000.0, 5000.0 } },
++	{ controls::AwbDaylight, { 5500.0, 6500.0 } },
++	{ controls::AwbCloudy, { 7000.0, 8600.0 } },
+ };
+ 
+ } /* namespace */
+ 
+-int Awb::init(IPAContext &context, const ValueNode &tuningData)
++int Awb::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	damping_ = tuningData["damping"].get<double>(damping_);
+ 	startTemperature_ = tuningData["startTemperature"].get<double>(startTemperature_);
+@@ -105,7 +105,7 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ 
+ 	for (const auto &point : tuningData["locus"].asList()) {
+ 		auto cct = point["cct"].get<int32_t>();
+-		const ValueNode &chromaticity = point["chromaticity"];
++		const YamlObject &chromaticity = point["chromaticity"];
+ 
+ 		if (!cct || chromaticity.size() != 2) {
+ 			LOG(ExynosBECoreAwb, Error)
+@@ -159,7 +159,7 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ 	std::vector<ControlValue> modes;
+ 	for (const auto &[mode, range] : kModes)
+ 		modes.emplace_back(mode);
+-	context.ctrlMap[&controls::AwbMode] = ControlInfo(modes, controls::AwbModeAuto);
++	context.ctrlMap[&controls::AwbMode] = ControlInfo(modes, controls::AwbAuto);
+ 
+ 	LOG(ExynosBECoreAwb, Info)
+ 		<< "Illuminant locus: " << locus_.size() << " points from "
+@@ -184,9 +184,9 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+  * Missing priors are not an error.  Without them this is the search alone,
+  * which is the half that does the work; see the note at coarse search.
+  */
+-int Awb::readPriors(const ValueNode &tuningData)
++int Awb::readPriors(const YamlObject &tuningData)
+ {
+-	const ValueNode &priors = tuningData["priors"];
++	const YamlObject &priors = tuningData["priors"];
+ 
+ 	if (!priors)
+ 		return 0;
+@@ -194,9 +194,9 @@ int Awb::readPriors(const ValueNode &tuningData)
+ 	for (const auto &entry : priors.asList()) {
+ 		auto bv = entry["bv"].get<double>();
+ 		auto temperatures =
+-			entry["cct"].get<std::vector<double>>();
++			entry["cct"].getList<double>();
+ 		auto probabilities =
+-			entry["probability"].get<std::vector<double>>();
++			entry["probability"].getList<double>();
+ 
+ 		if (!bv || !temperatures || !probabilities ||
+ 		    temperatures->size() != probabilities->size() ||
+@@ -283,7 +283,7 @@ int Awb::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 	 */
+ 	context.activeState.awb.manual = context.activeState.awb.automatic;
+ 	context.activeState.awb.autoEnabled = true;
+-	context.activeState.awb.mode = controls::AwbModeAuto;
++	context.activeState.awb.mode = controls::AwbAuto;
+ 
+ 	return 0;
+ }
+diff --git a/src/ipa/exynos-becore/algorithms/awb.h b/src/ipa/exynos-becore/algorithms/awb.h
+index afc7ed96..46aab44a 100644
+--- a/src/ipa/exynos-becore/algorithms/awb.h
++++ b/src/ipa/exynos-becore/algorithms/awb.h
+@@ -52,7 +52,7 @@ public:
+ 	Awb() = default;
+ 	~Awb() = default;
+ 
+-	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void queueRequest(IPAContext &context, const uint32_t frame,
+ 			  IPAFrameContext &frameContext,
+@@ -69,7 +69,7 @@ public:
+ 			     ControlList &metadata) override;
+ 
+ private:
+-	int readPriors(const ValueNode &tuningData);
++	int readPriors(const YamlObject &tuningData);
+ 	double project(double rg, double bg) const;
+ 	Chromaticity chromaticityFor(double cct) const;
+ 	double temperatureOf(const WhiteBalanceGains &gains) const;
+diff --git a/src/ipa/exynos-becore/algorithms/ccm.cpp b/src/ipa/exynos-becore/algorithms/ccm.cpp
+index 55ab267f..2da6fbcd 100644
+--- a/src/ipa/exynos-becore/algorithms/ccm.cpp
++++ b/src/ipa/exynos-becore/algorithms/ccm.cpp
+@@ -239,7 +239,7 @@ bool rangesAscend(const std::vector<T> &entries, const char *what)
+ }
+ 
+ std::optional<std::array<float, EXYNOS_BECORE_CCM_COEFFICIENTS>>
+-parseCoefficients(const ValueNode &node)
++parseCoefficients(const YamlObject &node)
+ {
+ 	std::array<float, EXYNOS_BECORE_CCM_COEFFICIENTS> matrix;
+ 	unsigned int i = 0;
+@@ -293,7 +293,7 @@ Ccm::Ccm()
+ 	backEndOnly_ = true;
+ }
+ 
+-int Ccm::init(IPAContext &context, const ValueNode &tuningData)
++int Ccm::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	context.ctrlMap[&controls::ColourCorrectionMatrix] =
+ 		ControlInfo(-8.0f, 8.0f, 0.0f);
+@@ -312,7 +312,7 @@ int Ccm::init(IPAContext &context, const ValueNode &tuningData)
+ 	}
+ 
+ 	for (const auto &entry : tuningData["bands"].asList()) {
+-		const ValueNode &range = entry["bv"];
++		const YamlObject &range = entry["bv"];
+ 		if (range.size() != 2) {
+ 			LOG(ExynosBECoreCcm, Error)
+ 				<< "a band's bv is not two numbers";
+@@ -323,7 +323,7 @@ int Ccm::init(IPAContext &context, const ValueNode &tuningData)
+ 			      range[1].get<int32_t>(0), {} };
+ 
+ 		for (const auto &child : entry["regions"].asList()) {
+-			const ValueNode &cct = child["cct"];
++			const YamlObject &cct = child["cct"];
+ 			if (cct.size() != 2) {
+ 				LOG(ExynosBECoreCcm, Error)
+ 					<< "a region's cct is not two numbers";
+diff --git a/src/ipa/exynos-becore/algorithms/ccm.h b/src/ipa/exynos-becore/algorithms/ccm.h
+index 63bce80a..f43fb206 100644
+--- a/src/ipa/exynos-becore/algorithms/ccm.h
++++ b/src/ipa/exynos-becore/algorithms/ccm.h
+@@ -44,7 +44,7 @@ public:
+ 	Ccm();
+ 	~Ccm() = default;
+ 
+-	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void queueRequest(IPAContext &context, const uint32_t frame,
+ 			  IPAFrameContext &frameContext,
+diff --git a/src/ipa/exynos-becore/algorithms/clut.cpp b/src/ipa/exynos-becore/algorithms/clut.cpp
+index 26edd376..c21b006e 100644
+--- a/src/ipa/exynos-becore/algorithms/clut.cpp
++++ b/src/ipa/exynos-becore/algorithms/clut.cpp
+@@ -102,7 +102,7 @@ std::tuple<const T *, const T *, double> between(const std::vector<T> &entries,
+  * the split is on the slowest axis, so a plane is one red value and the flat
+  * order the block wants falls out of concatenating them.
+  */
+-bool readLattice(const ValueNode &node, ChromaLattice &lattice,
++bool readLattice(const YamlObject &node, ChromaLattice &lattice,
+ 		 const char *what)
+ {
+ 	constexpr unsigned int kPlane = EXYNOS_BECORE_CLUT_AXIS_NODES *
+@@ -173,10 +173,10 @@ Clut::Clut()
+ 	enabled_ = !getenv("EXYNOS_BECORE_CLUT_OFF");
+ }
+ 
+-int Clut::init(IPAContext &context, const ValueNode &tuningData)
++int Clut::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	for (const auto &entry : tuningData["bands"].asList()) {
+-		const ValueNode &range = entry["bv"];
++		const YamlObject &range = entry["bv"];
+ 		if (range.size() != 2) {
+ 			LOG(ExynosBECoreClut, Error)
+ 				<< "a band's bv is not two numbers";
+@@ -187,7 +187,7 @@ int Clut::init(IPAContext &context, const ValueNode &tuningData)
+ 				  range[1].get<double>(0.0), {} };
+ 
+ 		for (const auto &child : entry["regions"].asList()) {
+-			const ValueNode &cct = child["cct"];
++			const YamlObject &cct = child["cct"];
+ 			if (cct.size() != 2) {
+ 				LOG(ExynosBECoreClut, Error)
+ 					<< "a region's cct is not two numbers";
+diff --git a/src/ipa/exynos-becore/algorithms/clut.h b/src/ipa/exynos-becore/algorithms/clut.h
+index 6fb8412c..a69c3fcf 100644
+--- a/src/ipa/exynos-becore/algorithms/clut.h
++++ b/src/ipa/exynos-becore/algorithms/clut.h
+@@ -47,7 +47,7 @@ public:
+ 	Clut();
+ 	~Clut() = default;
+ 
+-	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     ExynosBECoreParams *params) override;
+diff --git a/src/ipa/exynos-becore/algorithms/gamma.cpp b/src/ipa/exynos-becore/algorithms/gamma.cpp
+index 800f108d..5d4ffc92 100644
+--- a/src/ipa/exynos-becore/algorithms/gamma.cpp
++++ b/src/ipa/exynos-becore/algorithms/gamma.cpp
+@@ -49,12 +49,12 @@ Gamma::Gamma()
+ 	backEndOnly_ = true;
+ }
+ 
+-int Gamma::init(IPAContext &context, const ValueNode &tuningData)
++int Gamma::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	ToneCurve curve;
+ 
+ 	for (unsigned int c = 0; c < EXYNOS_BECORE_GAMMA_CHANNELS; c++) {
+-		const ValueNode &channel = tuningData[kChannelNames[c]];
++		const YamlObject &channel = tuningData[kChannelNames[c]];
+ 		unsigned int i = 0;
+ 
+ 		if (channel.size() != EXYNOS_BECORE_GAMMA_POINTS) {
+diff --git a/src/ipa/exynos-becore/algorithms/gamma.h b/src/ipa/exynos-becore/algorithms/gamma.h
+index 4cf4b5e7..74c90b9f 100644
+--- a/src/ipa/exynos-becore/algorithms/gamma.h
++++ b/src/ipa/exynos-becore/algorithms/gamma.h
+@@ -27,7 +27,7 @@ public:
+ 	Gamma();
+ 	~Gamma() = default;
+ 
+-	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     ExynosBECoreParams *params) override;
+diff --git a/src/ipa/exynos-becore/algorithms/lsc.cpp b/src/ipa/exynos-becore/algorithms/lsc.cpp
+index 8e0d913d..c400b757 100644
+--- a/src/ipa/exynos-becore/algorithms/lsc.cpp
++++ b/src/ipa/exynos-becore/algorithms/lsc.cpp
+@@ -38,9 +38,9 @@ namespace algorithms {
+  * correction wants and which the driver refuses, so it is caught here for the
+  * same reason the tone curve's checks are.
+  */
+-int Lsc::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++int Lsc::init([[maybe_unused]] IPAContext &context, const YamlObject &tuningData)
+ {
+-	const ValueNode &node = tuningData["gains"];
++	const YamlObject &node = tuningData["gains"];
+ 	ShadingGrid grid;
+ 	unsigned int row = 0;
+ 
+diff --git a/src/ipa/exynos-becore/algorithms/lsc.h b/src/ipa/exynos-becore/algorithms/lsc.h
+index 8b16ff11..e5181a89 100644
+--- a/src/ipa/exynos-becore/algorithms/lsc.h
++++ b/src/ipa/exynos-becore/algorithms/lsc.h
+@@ -30,7 +30,7 @@ public:
+ 	Lsc() = default;
+ 	~Lsc() = default;
+ 
+-	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+diff --git a/src/ipa/exynos-becore/algorithms/ltm.cpp b/src/ipa/exynos-becore/algorithms/ltm.cpp
+index bab5b159..ff0cb5d3 100644
+--- a/src/ipa/exynos-becore/algorithms/ltm.cpp
++++ b/src/ipa/exynos-becore/algorithms/ltm.cpp
+@@ -471,7 +471,7 @@ Ltm::Ltm()
+  * error looks like, and failing here names the tuning file where failing there
+  * names a buffer.
+  */
+-int Ltm::readCurve(const ValueNode &node, const char *what,
++int Ltm::readCurve(const YamlObject &node, const char *what,
+ 		   unsigned int points, unsigned int one, uint16_t *out)
+ {
+ 	unsigned int i = 0;
+@@ -606,7 +606,7 @@ unsigned int Ltm::guideDeviation(const GuideCurve &curve)
+ 	return worst;
+ }
+ 
+-int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++int Ltm::init([[maybe_unused]] IPAContext &context, const YamlObject &tuningData)
+ {
+ 	ToneAdjust toneAdjust;
+ 	GuideCurve guide;
+@@ -639,7 +639,7 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ 	 * `v ** 0.5` curve instead of this one costs more than the whole
+ 	 * difference between this algorithm and the one it replaced.
+ 	 */
+-	const ValueNode &node = tuningData["guide_curve"];
++	const YamlObject &node = tuningData["guide_curve"];
+ 
+ 	if (node) {
+ 		ret = readCurve(node, "guide curve",
+diff --git a/src/ipa/exynos-becore/algorithms/ltm.h b/src/ipa/exynos-becore/algorithms/ltm.h
+index 48e3d488..8b3b554d 100644
+--- a/src/ipa/exynos-becore/algorithms/ltm.h
++++ b/src/ipa/exynos-becore/algorithms/ltm.h
+@@ -47,7 +47,7 @@ public:
+ 	 */
+ 	~Ltm();
+ 
+-	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	int configure(IPAContext &context,
+ 		      const IPAConfigInfo &configInfo) override;
+ 	void queueRequest(IPAContext &context, const uint32_t frame,
+@@ -89,7 +89,7 @@ private:
+ 	 */
+ 	static constexpr unsigned int kGuideTolerance = 4;
+ 
+-	int readCurve(const ValueNode &node, const char *what, unsigned int points,
++	int readCurve(const YamlObject &node, const char *what, unsigned int points,
+ 		      unsigned int one, uint16_t *out);
+ 	void placeLevels();
+ 	double guideInverse(const GuideCurve &curve, double coordinate) const;
+diff --git a/src/ipa/exynos-becore/algorithms/metering.cpp b/src/ipa/exynos-becore/algorithms/metering.cpp
+index ff2277df..973a2f4c 100644
+--- a/src/ipa/exynos-becore/algorithms/metering.cpp
++++ b/src/ipa/exynos-becore/algorithms/metering.cpp
+@@ -53,7 +53,7 @@ LOG_DEFINE_CATEGORY(ExynosBECoreMetering)
+ namespace {
+ 
+ /* A threshold out of the tuning file, checked against the field's own range. */
+-bool parseThreshold(const ValueNode &node, const char *what, int16_t &out)
++bool parseThreshold(const YamlObject &node, const char *what, int16_t &out)
+ {
+ 	auto value = node.get<int32_t>();
+ 
+@@ -75,10 +75,10 @@ bool parseThreshold(const ValueNode &node, const char *what, int16_t &out)
+ namespace algorithms {
+ 
+ int Metering::init([[maybe_unused]] IPAContext &context,
+-		   const ValueNode &tuningData)
++		   const YamlObject &tuningData)
+ {
+-	const ValueNode &awb = tuningData["awb"];
+-	const ValueNode &ae = tuningData["ae"];
++	const YamlObject &awb = tuningData["awb"];
++	const YamlObject &ae = tuningData["ae"];
+ 	unsigned int i = 0;
+ 
+ 	if (!parseThreshold(awb["saturation"], "awb.saturation",
+@@ -91,7 +91,7 @@ int Metering::init([[maybe_unused]] IPAContext &context,
+ 			    thresholds_.ae_dark_threshold))
+ 		return -EINVAL;
+ 
+-	const ValueNode &coeff = tuningData["awb_luma_coeff"];
++	const YamlObject &coeff = tuningData["awb_luma_coeff"];
+ 	if (coeff.size() != EXYNOS_ISPFE_WB_GAINS) {
+ 		LOG(ExynosBECoreMetering, Error)
+ 			<< "Metering.awb_luma_coeff has " << coeff.size()
+@@ -112,7 +112,7 @@ int Metering::init([[maybe_unused]] IPAContext &context,
+ 		thresholds_.awb_luma_coeff[i++] = *value;
+ 	}
+ 
+-	const ValueNode &window = tuningData["awb_luma_window"];
++	const YamlObject &window = tuningData["awb_luma_window"];
+ 	if (window.size() != 2) {
+ 		LOG(ExynosBECoreMetering, Error)
+ 			<< "Metering.awb_luma_window is not two numbers";
+diff --git a/src/ipa/exynos-becore/algorithms/metering.h b/src/ipa/exynos-becore/algorithms/metering.h
+index 6509a357..402addb6 100644
+--- a/src/ipa/exynos-becore/algorithms/metering.h
++++ b/src/ipa/exynos-becore/algorithms/metering.h
+@@ -21,7 +21,7 @@ public:
+ 	Metering() = default;
+ 	~Metering() = default;
+ 
+-	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+diff --git a/src/ipa/exynos-becore/algorithms/sharpen.cpp b/src/ipa/exynos-becore/algorithms/sharpen.cpp
+index e46cf4d7..ee792b82 100644
+--- a/src/ipa/exynos-becore/algorithms/sharpen.cpp
++++ b/src/ipa/exynos-becore/algorithms/sharpen.cpp
+@@ -47,7 +47,7 @@ Sharpen::Sharpen()
+ {
+ }
+ 
+-int Sharpen::init(IPAContext &context, const ValueNode &tuningData)
++int Sharpen::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	int ret = TreeAlgorithm::init(context, tuningData);
+ 	if (ret)
+diff --git a/src/ipa/exynos-becore/algorithms/sharpen.h b/src/ipa/exynos-becore/algorithms/sharpen.h
+index f7883ec2..7bb56c51 100644
+--- a/src/ipa/exynos-becore/algorithms/sharpen.h
++++ b/src/ipa/exynos-becore/algorithms/sharpen.h
+@@ -28,7 +28,7 @@ public:
+ 	Sharpen();
+ 	~Sharpen() = default;
+ 
+-	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     ExynosBECoreParams *params) override;
+diff --git a/src/ipa/exynos-becore/algorithms/tree.h b/src/ipa/exynos-becore/algorithms/tree.h
+index 27949823..bc0f5bec 100644
+--- a/src/ipa/exynos-becore/algorithms/tree.h
++++ b/src/ipa/exynos-becore/algorithms/tree.h
+@@ -59,7 +59,7 @@ public:
+ 	}
+ 
+ 	int init([[maybe_unused]] IPAContext &context,
+-		 const ValueNode &tuningData) override
++		 const YamlObject &tuningData) override
+ 	{
+ 		int ret = tree_.parse(name_, tuningData, kAxes, values_);
+ 		if (ret)
+diff --git a/src/ipa/exynos-becore/algorithms/yuvnr.cpp b/src/ipa/exynos-becore/algorithms/yuvnr.cpp
+index 8b0b5fdb..2269d7f9 100644
+--- a/src/ipa/exynos-becore/algorithms/yuvnr.cpp
++++ b/src/ipa/exynos-becore/algorithms/yuvnr.cpp
+@@ -43,7 +43,7 @@ Yuvnr::Yuvnr()
+ }
+ 
+ /* With this block goes the choice of an application: noise reduction or none */
+-int Yuvnr::init(IPAContext &context, const ValueNode &tuningData)
++int Yuvnr::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	static const std::array<ControlValue, 2> kModes = {
+ 		ControlValue(controls::draft::NoiseReductionModeOff),
+diff --git a/src/ipa/exynos-becore/algorithms/yuvnr.h b/src/ipa/exynos-becore/algorithms/yuvnr.h
+index 269c76de..3889328d 100644
+--- a/src/ipa/exynos-becore/algorithms/yuvnr.h
++++ b/src/ipa/exynos-becore/algorithms/yuvnr.h
+@@ -28,7 +28,7 @@ public:
+ 	Yuvnr();
+ 	~Yuvnr() = default;
+ 
+-	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     ExynosBECoreParams *params) override;
+diff --git a/src/ipa/exynos-becore/exynos-becore.cpp b/src/ipa/exynos-becore/exynos-becore.cpp
+index 59a89c8c..4131a709 100644
+--- a/src/ipa/exynos-becore/exynos-becore.cpp
++++ b/src/ipa/exynos-becore/exynos-becore.cpp
+@@ -49,7 +49,7 @@
+ 
+ #include <libcamera/base/file.h>
+ #include <libcamera/base/log.h>
+-#include <span>
++#include <libcamera/base/span.h>
+ #include <libcamera/base/utils.h>
+ 
+ #include <libcamera/control_ids.h>
+@@ -121,7 +121,7 @@ private:
+ 	void prepareCrop(const IPAFrameContext &frameContext, BECoreParams &params);
+ 	void setControls();
+ 	void reportParams(ControlList &metadata,
+-			  const Control<std::span<const uint32_t>> &control,
++			  const Control<Span<const uint32_t>> &control,
+ 			  const uint8_t *data, size_t bytes);
+ 	int describeSensor(const IPACameraSensorInfo &info,
+ 			   const ControlInfoMap &controls);
+@@ -339,7 +339,7 @@ int IPAExynosBECore::init(const IPASettings &settings,
+ 		return ret;
+ 	}
+ 
+-	std::unique_ptr<ValueNode> data = YamlParser::parse(file);
++	std::unique_ptr<YamlObject> data = YamlParser::parse(file);
+ 	if (!data)
+ 		return -EINVAL;
+ 
+@@ -539,7 +539,7 @@ void IPAExynosBECore::queueRequest(uint32_t request, const ControlList &controls
+  * to three bytes short.
+  */
+ void IPAExynosBECore::reportParams(ControlList &metadata,
+-				   const Control<std::span<const uint32_t>> &control,
++				   const Control<Span<const uint32_t>> &control,
+ 				   const uint8_t *data, size_t bytes)
+ {
+ 	constexpr size_t kMaxElements = 65535;
+@@ -558,7 +558,7 @@ void IPAExynosBECore::reportParams(ControlList &metadata,
+ 	}
+ 
+ 	metadata.set(control,
+-		     std::span<const uint32_t>(reinterpret_cast<const uint32_t *>(data),
++		     Span<const uint32_t>(reinterpret_cast<const uint32_t *>(data),
+ 					  bytes / sizeof(uint32_t)));
+ }
+ 
+@@ -684,7 +684,7 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
+ 				EXYNOS_BECORE_PARAMS_MAX_SIZE);
+ 
+ 	BECoreParams backEnd(haveBackEnd ? it->second.planes()[0]
+-					 : std::span<uint8_t>(scratch_));
++					 : Span<uint8_t>(scratch_));
+ 	ISPFEParams frontEnd(front->second.planes()[0]);
+ 	ExynosBECoreParams params{ &backEnd, &frontEnd };
+ 
+@@ -763,7 +763,7 @@ void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
+ 		return;
+ 	}
+ 
+-	std::span<uint8_t> data = it->second.planes()[0];
++	Span<uint8_t> data = it->second.planes()[0];
+ 	if (data.size() < sizeof(exynos_ispfe_stats_buffer)) {
+ 		LOG(IPAExynosBECore, Error)
+ 			<< "Statistics buffer is " << data.size() << " bytes";
+@@ -928,6 +928,7 @@ const struct IPAModuleInfo ipaModuleInfo = {
+ 	IPA_MODULE_API_VERSION,
+ 	1,
+ 	"exynos-becore",
++	"exynos-becore",
+ };
+ 
+ IPAInterface *ipaCreate()
+diff --git a/src/ipa/exynos-becore/params.h b/src/ipa/exynos-becore/params.h
+index 590a1a40..af2ca70d 100644
+--- a/src/ipa/exynos-becore/params.h
++++ b/src/ipa/exynos-becore/params.h
+@@ -80,7 +80,7 @@ struct param_traits {
+ class BECoreParams : public V4L2Params<details::param_traits>
+ {
+ public:
+-	BECoreParams(std::span<uint8_t> data)
++	BECoreParams(Span<uint8_t> data)
+ 		: V4L2Params(data, V4L2_ISP_PARAMS_VERSION_V1)
+ 	{
+ 	}
+@@ -150,7 +150,7 @@ struct ispfe_param_traits {
+ class ISPFEParams : public V4L2Params<details::ispfe_param_traits>
+ {
+ public:
+-	ISPFEParams(std::span<uint8_t> data)
++	ISPFEParams(Span<uint8_t> data)
+ 		: V4L2Params(data, V4L2_ISP_PARAMS_VERSION_V1)
+ 	{
+ 	}
+diff --git a/src/ipa/exynos-becore/tuning_tree.cpp b/src/ipa/exynos-becore/tuning_tree.cpp
+index 408fd4c7..744a6a65 100644
+--- a/src/ipa/exynos-becore/tuning_tree.cpp
++++ b/src/ipa/exynos-becore/tuning_tree.cpp
+@@ -29,15 +29,15 @@ int32_t toNearest(double value)
+ 
+ } /* namespace */
+ 
+-int TuningTree::parse(const char *what, const ValueNode &data,
+-		      std::span<const char *const> known, size_t values)
++int TuningTree::parse(const char *what, const YamlObject &data,
++		      Span<const char *const> known, size_t values)
+ {
+ 	values_ = values;
+ 	axes_.clear();
+ 	keys_.clear();
+ 	nodes_.clear();
+ 
+-	const ValueNode &list = data["axes"];
++	const YamlObject &list = data["axes"];
+ 	if (!list.size()) {
+ 		LOG(ExynosBECoreTuningTree, Error) << what << " names no axes";
+ 		return -EINVAL;
+@@ -207,7 +207,7 @@ TuningTree::Position TuningTree::locate(const Axis &axis, double value) const
+  * values over the whole gain range, which its generator measures; for the
+  * others the leaves are further apart and the same argument holds.
+  */
+-void TuningTree::interpolate(std::span<const double> position, __s32 *out) const
++void TuningTree::interpolate(Span<const double> position, __s32 *out) const
+ {
+ 	if (nodes_.empty() || position.size() != axes_.size())
+ 		return;
+diff --git a/src/ipa/exynos-becore/tuning_tree.h b/src/ipa/exynos-becore/tuning_tree.h
+index d974b228..6b3d2f09 100644
+--- a/src/ipa/exynos-becore/tuning_tree.h
++++ b/src/ipa/exynos-becore/tuning_tree.h
+@@ -14,7 +14,7 @@
+ #include <vector>
+ 
+ #include <libcamera/base/log.h>
+-#include <span>
++#include <libcamera/base/span.h>
+ 
+ #include "libcamera/internal/yaml_parser.h"
+ 
+@@ -66,10 +66,10 @@ public:
+ 	 * here rather than silently read as another, which would be a picture
+ 	 * tuned for the wrong scene.
+ 	 */
+-	int parse(const char *what, const ValueNode &data,
+-		  std::span<const char *const> known, size_t values);
++	int parse(const char *what, const YamlObject &data,
++		  Span<const char *const> known, size_t values);
+ 
+-	void interpolate(std::span<const double> position, __s32 *out) const;
++	void interpolate(Span<const double> position, __s32 *out) const;
+ 
+ 	/* The axes this tree turned out to have, outermost first. */
+ 	const std::vector<std::string> &keys() const { return keys_; }
+diff --git a/src/libcamera/converter/converter_exynos_gdc.cpp b/src/libcamera/converter/converter_exynos_gdc.cpp
+index 48d77b65..cb64c822 100644
+--- a/src/libcamera/converter/converter_exynos_gdc.cpp
++++ b/src/libcamera/converter/converter_exynos_gdc.cpp
+@@ -7,7 +7,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
+-#include <span>
++#include <libcamera/base/span.h>
+ 
+ #include <linux/exynos-gdc.h>
+ 
+@@ -108,7 +108,8 @@ bool ConverterExynosGDC::supports(const PixelFormat &format, const Size &size) c
+ int ConverterExynosGDC::configure(const StreamConfiguration &inputCfg,
+ 				  const StreamConfiguration &outputCfg)
+ {
+-	int ret = converter_.configure(inputCfg, { outputCfg });
++	StreamConfiguration output = outputCfg;
++	int ret = converter_.configure(inputCfg, { output });
+ 	if (ret)
+ 		return ret;
+ 
+@@ -169,7 +170,7 @@ int ConverterExynosGDC::setWarp(const Lens &lens, const Rectangle &crop,
+ 
+ 	ControlList ctrls;
+ 	ctrls.set(V4L2_CID_EXYNOS_GDC_DISPLACEMENT_MAP,
+-		  std::span<const int32_t>(reinterpret_cast<const int32_t *>(map.data()),
++		  Span<const int32_t>(reinterpret_cast<const int32_t *>(map.data()),
+ 				      map.size()));
+ 
+ 	int ret = converter_.applyControls(stream_, ctrls);
+diff --git a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp b/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
+index 5bd4d7cc..94dabff1 100644
+--- a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
++++ b/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
+@@ -76,12 +76,12 @@
+ #include "libcamera/internal/device_enumerator.h"
+ #include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/global_configuration.h"
++#include "libcamera/internal/ipa_manager.h"
+ #include "libcamera/internal/media_device.h"
+ #include "libcamera/internal/pipeline_handler.h"
+ #include "libcamera/internal/request.h"
+ #include "libcamera/internal/v4l2_subdevice.h"
+ #include "libcamera/internal/v4l2_videodevice.h"
+-#include "libcamera/internal/value_node.h"
+ #include "libcamera/internal/yaml_parser.h"
+ 
+ namespace libcamera {
+@@ -182,11 +182,11 @@ const char *locationName(const ControlList &props)
+ 		return nullptr;
+ 
+ 	switch (*location) {
+-	case properties::LocationFront:
++	case properties::CameraLocationFront:
+ 		return "front";
+-	case properties::LocationBack:
++	case properties::CameraLocationBack:
+ 		return "back";
+-	case properties::LocationExternal:
++	case properties::CameraLocationExternal:
+ 		return "external";
+ 	default:
+ 		return nullptr;
+@@ -516,7 +516,7 @@ public:
+ 	}
+ 
+ 	std::unique_ptr<CameraConfiguration>
+-	generateConfiguration(Camera *camera, std::span<const StreamRole> roles) override;
++	generateConfiguration(Camera *camera, Span<const StreamRole> roles) override;
+ 	int configure(Camera *camera, CameraConfiguration *config) override;
+ 
+ 	int exportFrameBuffers(Camera *camera, Stream *stream,
+@@ -1070,7 +1070,7 @@ void ExynosBECoreCameraData::setFrameLimits(const ControlList &controls)
+ 
+ int ExynosBECoreCameraData::loadIPA()
+ {
+-	ipa_ = pipe()->createIPA<ipa::exynos_becore::IPAProxyExynosBECore>(1, 1);
++	ipa_ = IPAManager::createIPA<ipa::exynos_becore::IPAProxyExynosBECore>(pipe(), 1, 1);
+ 	if (!ipa_)
+ 		return -ENOENT;
+ 
+@@ -1125,9 +1125,9 @@ int ExynosBECoreCameraData::loadIPA()
+ 	Size sensorSize = sensor_->resolution();
+ 	File file(tuningFile);
+ 	if (file.open(File::OpenModeFlag::ReadOnly)) {
+-		std::unique_ptr<ValueNode> tuning = YamlParser::parse(file);
++		std::unique_ptr<YamlObject> tuning = YamlParser::parse(file);
+ 		std::optional<std::vector<uint32_t>> size =
+-			tuning ? (*tuning)["sensorSize"].get<std::vector<uint32_t>>()
++			tuning ? (*tuning)["sensorSize"].getList<uint32_t>()
+ 			       : std::nullopt;
+ 
+ 		if (size && size->size() == 2)
+@@ -1931,7 +1931,7 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
+ 
+ std::unique_ptr<CameraConfiguration>
+ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
+-						   std::span<const StreamRole> roles)
++						   Span<const StreamRole> roles)
+ {
+ 	ExynosBECoreCameraData *data = cameraData(camera);
+ 	std::unique_ptr<CameraConfiguration> config =
+@@ -2800,7 +2800,7 @@ int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
+ 
+ 	std::vector<IPABuffer> ipaBuffers;
+ 	for (auto [i, buffer] : utils::enumerate(paramsBuffers_)) {
+-		std::span<const FrameBuffer::Plane> planes = buffer->planes();
++		Span<const FrameBuffer::Plane> planes = buffer->planes();
+ 
+ 		buffer->setCookie(i);
+ 		ipaBuffers.emplace_back(buffer->cookie(),
+@@ -2810,7 +2810,7 @@ int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
+ 	}
+ 
+ 	for (auto [i, buffer] : utils::enumerate(frontParamsBuffers_)) {
+-		std::span<const FrameBuffer::Plane> planes = buffer->planes();
++		Span<const FrameBuffer::Plane> planes = buffer->planes();
+ 
+ 		buffer->setCookie(i + frontParamsCookieBase);
+ 		ipaBuffers.emplace_back(buffer->cookie(),
+@@ -2832,7 +2832,7 @@ int ExynosBECoreCameraData::allocateStatsBuffers(unsigned int count)
+ 
+ 	std::vector<IPABuffer> ipaBuffers;
+ 	for (auto [i, buffer] : utils::enumerate(statsBuffers_)) {
+-		std::span<const FrameBuffer::Plane> planes = buffer->planes();
++		Span<const FrameBuffer::Plane> planes = buffer->planes();
+ 
+ 		/* Distinct from the parameters buffers', which start at zero. */
+ 		buffer->setCookie(i + statsCookieBase);
+@@ -2850,7 +2850,7 @@ void ExynosBECoreCameraData::freeStatsBuffers()
+ {
+ 	std::vector<IPABuffer> ipaBuffers;
+ 	for (const std::unique_ptr<FrameBuffer> &buffer : statsBuffers_) {
+-		std::span<const FrameBuffer::Plane> planes = buffer->planes();
++		Span<const FrameBuffer::Plane> planes = buffer->planes();
+ 
+ 		ipaBuffers.emplace_back(buffer->cookie(),
+ 					std::vector<FrameBuffer::Plane>{
+@@ -2868,7 +2868,7 @@ void ExynosBECoreCameraData::freeParamsBuffers()
+ 	std::vector<IPABuffer> ipaBuffers;
+ 	for (const auto *pool : { &paramsBuffers_, &frontParamsBuffers_ }) {
+ 		for (const std::unique_ptr<FrameBuffer> &buffer : *pool) {
+-			std::span<const FrameBuffer::Plane> planes = buffer->planes();
++			Span<const FrameBuffer::Plane> planes = buffer->planes();
+ 
+ 			ipaBuffers.emplace_back(buffer->cookie(),
+ 						std::vector<FrameBuffer::Plane>{
+@@ -3005,19 +3005,19 @@ void PipelineHandlerExynosBECore::groupLenses(
+ {
+ 	const GlobalConfiguration &configuration =
+ 		cameraManager()->_d()->configuration();
+-	const ValueNode &groups =
++	const YamlObject &groups =
+ 		configuration.configuration()["pipelines"]["exynos-becore"]["cameras"];
+ 
+-	for (const ValueNode &group : groups.asList()) {
++	for (const YamlObject &group : groups.asList()) {
+ 		std::vector<std::unique_ptr<ExynosBECoreCameraData>> lenses;
+ 		const ExynosBECoreCameraData *primary = nullptr;
+ 		std::size_t position = cameras.size();
+ 		bool valid = true;
+ 
+-		for (const ValueNode &entry : group["lenses"].asList()) {
++		for (const YamlObject &entry : group["lenses"].asList()) {
+ 			const auto id = entry["id"].get<std::string>();
+ 			const auto focalLength = entry["focal_length"].get<double>();
+-			const auto centre = entry["centre"].get<std::vector<double>>();
++			const auto centre = entry["centre"].getList<double>();
+ 
+ 			auto it = std::find_if(cameras.begin(), cameras.end(),
+ 					       [&](const auto &camera) {
+@@ -3039,7 +3039,7 @@ void PipelineHandlerExynosBECore::groupLenses(
+ 			(*it)->centre_[1] = (*centre)[1];
+ 			(*it)->sensitivity_ = entry["sensitivity"].get<double>(1.0);
+ 
+-			const auto distortion = entry["distortion"].get<std::vector<double>>();
++			const auto distortion = entry["distortion"].getList<double>();
+ 			if (distortion && !distortion->empty() && distortion->size() <= 5) {
+ 				std::array<double, 5> k{};
+ 				std::copy(distortion->begin(), distortion->end(), k.begin());

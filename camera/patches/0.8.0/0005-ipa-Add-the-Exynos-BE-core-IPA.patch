@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Steffen Deusch <steffen@deusch.me>
+Date: Sat, 2 Jan 2027 10:58:53 +0530
+Subject: [PATCH] ipa: Add the Exynos BE-core IPA
+
+Build the image processing algorithms for the back end of Google's Tensor
+chips.
+
+[Arjun: one piece out of several commits, the whole history is in
+https://github.com/Trijal08/libcamera]
+
+diff --git a/meson_options.txt b/meson_options.txt
+index c9aeb4d5..daf2dadc 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -48,8 +48,8 @@ option('gstreamer',
+ 
+ option('ipas',
+         type : 'array',
+-        choices : ['ipu3', 'mali-c55', 'rkisp1', 'rpi/pisp', 'rpi/vc4',
+-                   'softisp', 'vimc'],
++        choices : ['exynos-becore', 'ipu3', 'mali-c55', 'rkisp1', 'rpi/pisp',
++                   'rpi/vc4', 'softisp', 'vimc'],
+         description : 'Select which IPA modules to build')
+ 
+ option('lc-compliance',
+diff --git a/src/ipa/meson.build b/src/ipa/meson.build
+index ab4a1897..d5c1fce5 100644
+--- a/src/ipa/meson.build
++++ b/src/ipa/meson.build
+@@ -25,6 +25,7 @@ subdir('libipa')
+ ipa_sign = files('ipa-sign.sh')
+ 
+ supported_ipas = {
++    'exynos-becore': 'exynos-becore',
+     'ipu3':       'ipu3',
+     'mali-c55':   'mali-c55',
+     'rkisp1':     'rkisp1',

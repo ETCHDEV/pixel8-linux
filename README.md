@@ -22,7 +22,7 @@ Run it on the phone, then restart. It fetches this repository, installs missing 
 | | no crashes of browsers and other programs with GTK 4 | Mesa reports success when it could not share a picture. The patch is [`graphics/egl-export-failed.patch`](graphics/egl-export-failed.patch) |
 | | VP9 videos do not end the browser | a fault in GStreamer before 1.28.8, so the processor decodes VP9 until then. H.264, HEVC and AV1 use the video chip |
 | `modem` | calls with and without VoLTE, texts, mobile data | the plugin for this modem is not in the official ModemManager yet |
-| `camera` | all three cameras with autofocus, in apps that use PipeWire | the official libcamera does not know these camera blocks yet |
+| `camera` | all three cameras with autofocus, in all apps | the official libcamera does not know these camera blocks yet |
 | `waydroid` | Android apps with the graphics chip, storage, video, cameras | see [`waydroid`](waydroid), not part of the one command |
 
 Only some parts, or something else:
@@ -36,7 +36,10 @@ sudo /opt/pixel8/bin/pixel8-setup undo      # out again, and the files from befo
 ```
 
 ## What it does to the system
-- What is built goes to `/opt/pixel8`. No program of the distribution is replaced, so updates do not break it, and nothing here breaks updates. After an update of PipeWire run `camera` again, and after one of Mesa `graphics`
+- What is built goes to `/opt/pixel8`. No program of the distribution is replaced, so updates do not break it, and nothing here breaks updates. After an update of libcamera run `camera` again, and after one of Mesa `graphics`. `check` says if the cameras need it
+- The cameras come with the same libcamera that the distribution has, built once more from its source with [these patches](camera/patches) and with all the other cameras it knows. A file in `/etc/ld.so.conf.d` lets the linker find it first, so every program has the cameras, whatever the desktop. Before that, the setup compares the symbols and the numbers of the controls with those of the distribution's library
+- Apps can set what libcamera has controls for: exposure, gain, exposure compensation, white balance, autofocus, zoom, frame rate, brightness, contrast, gamma, saturation, sharpness and noise reduction. Not yet: a fixed distance for the lens, test pictures of the sensor
+- There are patches for libcamera 0.7.0, which is tested, and 0.8.0, which nobody has built yet. With another release, or where the linker does not read `/etc/ld.so.conf.d`, the setup builds a newer libcamera next to it and a plugin for PipeWire, and only apps that use PipeWire get the cameras. Then run `camera` again also after an update of PipeWire
 - The other files go below `/usr`, the lists are in `/var/lib/pixel8/setup`
 - The limits for heat and the level of the speakers come from Android's files on the phone, which are copied once to `/var/lib/pixel8/android`. If Android was updated, remove `/var/lib/pixel8/android-done` and restart to copy them again. Without them, or if they make no sense, a Pixel 8 uses the same numbers built in. `journalctl -b -u pixel8-thermal` says which ones are in use
 - `undo` leaves the firmware, the calibration and Android's numbers, the settings that the modem saved in `/var/lib/exynos-modem`, and the packages
@@ -79,10 +82,10 @@ sudo /opt/pixel8/bin/carrier-settings-tool build-db CarrierSettings /usr/share/p
 `tests/run.sh` tests all this with a pretend phone, on any computer with Python.
 
 ## Where things come from
-- [Trijal08](https://github.com/Trijal08): the kernel for the Tensor phones, [exynos-modem](https://github.com/Trijal08/exynos-modem), the [ModemManager](https://github.com/Trijal08/ModemManager) with this modem, [libcamera](https://github.com/Trijal08/libcamera). The setup builds the first two from [ETCHDEV/exynos-modem](https://github.com/ETCHDEV/exynos-modem) and [ETCHDEV/ModemManager](https://github.com/ETCHDEV/ModemManager), which add some fixes, and libcamera with [`camera/pixel8.patch`](camera/pixel8.patch). The rules for the modem and the settings of the carriers come from [pmaports](https://github.com/Trijal08/pmaports)
+- [Trijal08](https://github.com/Trijal08): the kernel for the Tensor phones, [exynos-modem](https://github.com/Trijal08/exynos-modem), the [ModemManager](https://github.com/Trijal08/ModemManager) with this modem, [libcamera](https://github.com/Trijal08/libcamera). The setup builds the first two from [ETCHDEV/exynos-modem](https://github.com/ETCHDEV/exynos-modem) and [ETCHDEV/ModemManager](https://github.com/ETCHDEV/ModemManager), which add some fixes, and libcamera with the cameras of the Pixel 8. The parts of it by Steffen Deusch and Trijal keep their names in [`camera/patches`](camera/patches). The rules for the modem and the settings of the carriers come from [pmaports](https://github.com/Trijal08/pmaports)
 - The numbers for heat, speakers and light are read from Android on the phone. Those built in for heat and speakers, and the steps of the charge current, are Android's for the Pixel 8
 
 Made with AI assistance (Claude Opus 5.6) and tested on a Pixel 8.
 
 ## License
-GPL-3.0-or-later, except for `waydroid`, which has its own, see [`waydroid/README.md`](waydroid/README.md). `aosp-carrier-defaults.txt` has the default values of Android's CarrierConfigManager (Apache-2.0). The programs that are built, and `camera/pixel8.patch`, have the licenses of their projects: GPL-2.0-or-later for the modem, LGPL-2.1-or-later and CC0-1.0 for libcamera.
+GPL-3.0-or-later, except for `waydroid`, which has its own, see [`waydroid/README.md`](waydroid/README.md). `aosp-carrier-defaults.txt` has the default values of Android's CarrierConfigManager (Apache-2.0). The programs that are built, and `camera/patches`, have the licenses of their projects: GPL-2.0-or-later for the modem, LGPL-2.1-or-later and CC0-1.0 for libcamera.

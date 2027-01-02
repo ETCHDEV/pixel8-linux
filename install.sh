@@ -7,7 +7,7 @@
 #   install.sh files           firmware, speakers, heat and charging, sleep, sensors, sound settings
 #   install.sh graphics        Mesa 26.3 where the distribution has an older one, and fixes for crashes of browsers
 #   install.sh modem           calls, texts and mobile data. Builds ModemManager and the programs next to it
-#   install.sh camera          the three cameras. Builds libcamera and the plugin of PipeWire
+#   install.sh camera          the three cameras, for all programs. Builds the libcamera of the distribution with them
 #   install.sh waydroid        Android apps with the graphics chip and the cameras, see waydroid/README.md
 #   install.sh check           what is there and what is missing. Changes nothing
 #   install.sh undo            take the files and programs out again and bring back what was there before
@@ -82,12 +82,16 @@ debian() {
 	git-core) echo git ;;
 	glib2-devel) echo libglib2.0-dev ;;
 	gnutls-devel) echo libgnutls28-dev ;;
-	gstreamer1-devel) echo libgstreamer1.0-dev ;;
-	gstreamer1-plugins-base-devel) echo libgstreamer-plugins-base1.0-dev ;;
 	iproute) echo iproute2 ;;
 	libevent-devel) echo libevent-dev ;;
 	libgudev-devel) echo libgudev-1.0-dev ;;
+	libjpeg-turbo-devel) echo libjpeg-dev ;;
+	libpisp-devel) echo libpisp-dev ;;
+	libunwind-devel) echo libunwind-dev ;;
 	libyaml-devel) echo libyaml-dev ;;
+	libyuv-devel) echo libyuv-dev ;;
+	lttng-ust-devel) echo liblttng-ust-dev ;;
+	elfutils-devel) echo libdw-dev ;;
 	elfutils-libelf-devel) echo libelf-dev ;;
 	expat-devel) echo libexpat1-dev ;;
 	libX11-devel) echo libx11-dev libx11-xcb-dev ;;
@@ -154,7 +158,7 @@ put() {
 
 # take FILE: bring back the one from before, or remove it. Only files in these places were ever put anywhere
 take() {
-	case $1 in */../* | */..) return 0 ;; /usr/?* | /etc/apt/*/pixel8-mesa*) ;; *) return 0 ;; esac
+	case $1 in */../* | */..) return 0 ;; /usr/?* | /etc/apt/*/pixel8-mesa* | /etc/ld.so.conf.d/*pixel8*) ;; *) return 0 ;; esac
 	if [ -e "$STATE/before$1" ]; then
 		cp -a "$STATE/before$1" "$R$1.part"
 		mv -f "$R$1.part" "$R$1"
@@ -172,6 +176,7 @@ forget() {
 reload() {
 	systemctl daemon-reload
 	udevadm control --reload
+	! have ldconfig || ldconfig
 	# An older version had a file there
 	! have glib-compile-schemas || [ ! -d /usr/share/glib-2.0/schemas ] || glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null || true
 }
@@ -261,9 +266,12 @@ modem() {
 
 camera() {
 	need pipewire pipewire-plugin-libcamera git-core gcc gcc-c++ meson ninja-build pkgconf-pkg-config python3-jinja2 python3-ply python3-pyyaml \
-		openssl gnutls-devel libyaml-devel libevent-devel systemd-devel dbus-devel glib2-devel gstreamer1-devel gstreamer1-plugins-base-devel
+		openssl gnutls-devel libyaml-devel libevent-devel systemd-devel dbus-devel glib2-devel
+	# shellcheck disable=SC2046 # one word for each package
+	need $("$HERE/camera/build.sh" needs)
 	"$HERE/camera/build.sh" "$OPT" "$WORK"
-	put "$HERE/camera/files" camera
+	# For the linker, or only for PipeWire if there is no library for this distribution
+	if [ -e "$OPT/lib/camera" ]; then put "$HERE/camera/files" camera; else put "$HERE/camera/plugin" camera; fi
 	reload
 	say "camera: done"
 }
@@ -317,6 +325,14 @@ undo_part() {
 
 # ---- what is there ----
 
+# The plugin of the distribution's PipeWire stands for all programs here: the linker has to give it our library. And the
+# distribution must still have the same release, otherwise this needs "install.sh camera" again
+cameras_for_all() {
+	ldd "$(find /usr/lib /usr/lib64 -name libspa-libcamera.so 2>/dev/null | head -n 1)" | grep '=> /opt/pixel8/lib/camera/libcamera\.so' || return 1
+	release=$(find /opt/pixel8/lib/camera -name 'libcamera.so.*.*.*')
+	find /usr/lib /usr/lib64 -name "${release##*/}" 2>/dev/null | grep .
+}
+
 # ask NAME TEST
 ask() { if eval "$2" >/dev/null 2>&1; then echo "ok       $1"; else echo "MISSING  $1"; fi; }
 
@@ -333,7 +349,10 @@ check() {
 	ask 'programs of the modem' '[ -x /opt/pixel8/sbin/ModemManager ] && systemctl is-active exynos-modem sit-proxy'
 	ask 'modem' 'systemctl is-active ModemManager && mmcli -L | grep Modem/'
 	ask 'calls over LTE' 'ls /lib/firmware/samsung/s5300/carrierconfig/ims.db /var/lib/pixel8/firmware/samsung/s5300/carrierconfig/ims.db 2>/dev/null | grep .'
-	ask 'three cameras' '[ "$(timeout 20 /opt/pixel8/bin/cam -l 2>/dev/null | grep -c "^[0-9]:")" = 3 ]'
+	cam=/opt/pixel8/lib/camera/bin/cam
+	[ -x $cam ] || cam=/opt/pixel8/bin/cam
+	ask 'three cameras' '[ "$(timeout 20 $cam -l 2>/dev/null | grep -c "^[0-9]:")" = 3 ]'
+	ask 'cameras for all programs, not only with PipeWire' cameras_for_all
 	systemctl --failed --no-legend --plain | sed 's/ .*//; s/^/FAILED   /'
 }
 

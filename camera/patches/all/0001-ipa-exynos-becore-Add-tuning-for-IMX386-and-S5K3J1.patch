@@ -1,25 +1,15 @@
-diff --git a/src/ipa/exynos-becore/algorithms/af.cpp b/src/ipa/exynos-becore/algorithms/af.cpp
-index 90865bd..b895fcc 100644
---- a/src/ipa/exynos-becore/algorithms/af.cpp
-+++ b/src/ipa/exynos-becore/algorithms/af.cpp
-@@ -385,8 +385,12 @@ void Af::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
- 	}
- 
- 	if (!(stats->stats_type & EXYNOS_ISPFE_STATS_PDAF)) {
-+		/* The sensor sends no phase at all, so go by contrast alone */
- 		LOG(ExynosBECoreAf, Debug)
- 			<< "No phase-detect grid in " << utils::hex(stats->stats_type);
-+		if (state.af.state != controls::AfStateScanning)
-+			startScan(context);
-+		failScan(context, stats);
- 		return;
- 	}
- 
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arjun Talekar <ETCHDEV@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 10:58:54 +0530
+Subject: [PATCH] ipa: exynos-becore: Add tuning for IMX386 and S5K3J1
+
+Borrowed from the S5KGNK until these sensors are calibrated.
+
 diff --git a/src/ipa/exynos-becore/data/s5kgnk.yaml b/src/ipa/exynos-becore/data/imx386.yaml
 similarity index 99%
 copy from src/ipa/exynos-becore/data/s5kgnk.yaml
 copy to src/ipa/exynos-becore/data/imx386.yaml
-index b853b36..b078bc6 100644
+index b853b367..b078bc6c 100644
 --- a/src/ipa/exynos-becore/data/s5kgnk.yaml
 +++ b/src/ipa/exynos-becore/data/imx386.yaml
 @@ -1,12 +1,8 @@
@@ -45,7 +35,7 @@ index b853b36..b078bc6 100644
 -      slope: 0.00150
 -      invertPhase: true
 diff --git a/src/ipa/exynos-becore/data/meson.build b/src/ipa/exynos-becore/data/meson.build
-index 5ba3da6..8f9c088 100644
+index 5ba3da66..8f9c088d 100644
 --- a/src/ipa/exynos-becore/data/meson.build
 +++ b/src/ipa/exynos-becore/data/meson.build
 @@ -1,10 +1,12 @@
@@ -65,7 +55,7 @@ diff --git a/src/ipa/exynos-becore/data/s5kgnk.yaml b/src/ipa/exynos-becore/data
 similarity index 99%
 copy from src/ipa/exynos-becore/data/s5kgnk.yaml
 copy to src/ipa/exynos-becore/data/s5k3j1.yaml
-index b853b36..19bf240 100644
+index b853b367..19bf2404 100644
 --- a/src/ipa/exynos-becore/data/s5kgnk.yaml
 +++ b/src/ipa/exynos-becore/data/s5k3j1.yaml
 @@ -1,12 +1,8 @@
@@ -91,47 +81,3 @@ index b853b36..19bf240 100644
 -  - Af:
 -      slope: 0.00150
 -      invertPhase: true
-diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
-index 113b608..c24d86f 100644
---- a/src/ipa/libipa/camera_sensor_helper.cpp
-+++ b/src/ipa/libipa/camera_sensor_helper.cpp
-@@ -628,6 +628,19 @@ public:
- };
- REGISTER_CAMERA_SENSOR_HELPER("imx355", CameraSensorHelperImx355)
- 
-+class CameraSensorHelperImx386 : public CameraSensorHelper
-+{
-+public:
-+	CameraSensorHelperImx386()
-+	{
-+		/* 64 at 10 bits. */
-+		blackLevel_ = 4096;
-+		/* gain = 512 / (512 - code) */
-+		gain_ = AnalogueGainLinear{ 0, 512, -1, 512 };
-+	}
-+};
-+REGISTER_CAMERA_SENSOR_HELPER("imx386", CameraSensorHelperImx386)
-+
- class CameraSensorHelperImx415 : public CameraSensorHelper
- {
- public:
-@@ -832,6 +845,19 @@ public:
- };
- REGISTER_CAMERA_SENSOR_HELPER("ov5640", CameraSensorHelperOv5640)
- 
-+class CameraSensorHelperS5k3j1 : public CameraSensorHelper
-+{
-+public:
-+	CameraSensorHelperS5k3j1()
-+	{
-+		/* 64 at 10 bits. */
-+		blackLevel_ = 4096;
-+		/* gain = code / 32 */
-+		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
-+	}
-+};
-+REGISTER_CAMERA_SENSOR_HELPER("s5k3j1", CameraSensorHelperS5k3j1)
-+
- class CameraSensorHelperS5kgnk : public CameraSensorHelper
- {
- public:

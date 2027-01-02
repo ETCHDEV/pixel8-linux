@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arjun Talekar <ETCHDEV@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 10:58:54 +0530
+Subject: [PATCH] ipa: exynos-becore: af: Go by contrast alone without phases
+
+Not every sensor sends phases.
+
+diff --git a/src/ipa/exynos-becore/algorithms/af.cpp b/src/ipa/exynos-becore/algorithms/af.cpp
+index 90865bdc..b895fcc9 100644
+--- a/src/ipa/exynos-becore/algorithms/af.cpp
++++ b/src/ipa/exynos-becore/algorithms/af.cpp
+@@ -385,8 +385,12 @@ void Af::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 	}
+ 
+ 	if (!(stats->stats_type & EXYNOS_ISPFE_STATS_PDAF)) {
++		/* The sensor sends no phase at all, so go by contrast alone */
+ 		LOG(ExynosBECoreAf, Debug)
+ 			<< "No phase-detect grid in " << utils::hex(stats->stats_type);
++		if (state.af.state != controls::AfStateScanning)
++			startScan(context);
++		failScan(context, stats);
+ 		return;
+ 	}
+ 

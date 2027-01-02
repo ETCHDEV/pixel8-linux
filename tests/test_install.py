@@ -103,6 +103,15 @@ class Files(unittest.TestCase):
         self.assertTrue(os.path.exists(self.root + '/sys/etc/passwd'))
         self.assertEqual(self.tree(), self.begin)
 
+    def test_file_for_the_linker(self):
+        conf = '/etc/ld.so.conf.d/00-pixel8-camera.conf'
+        self.write('/sys/etc/ld.so.conf.d/libc.conf', '/usr/local/lib\n')
+        self.write('/repo' + conf, '/opt/pixel8/lib/camera\n')
+        self.assertEqual(self.put().returncode, 0)
+        self.assertTrue(os.path.exists(self.root + '/sys' + conf))
+        self.assertEqual(self.undo().returncode, 0)
+        self.assertEqual(os.listdir(self.root + '/sys/etc/ld.so.conf.d'), ['libc.conf'])
+
     def test_speakers_are_quiet_after_undo(self):
         state = """state.aocaudio {
 	control.1 {

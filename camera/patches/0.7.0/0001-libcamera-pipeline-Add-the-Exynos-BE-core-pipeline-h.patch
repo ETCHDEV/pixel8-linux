@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Steffen Deusch <steffen@deusch.me>
+Date: Sat, 2 Jan 2027 10:58:53 +0530
+Subject: [PATCH] libcamera: pipeline: Add the Exynos BE-core pipeline handler
+
+Register the handler for the camera receiver (ISPFE) and the back end
+(BE-core) of Google's Tensor chips, its interface to the IPA and its vendor
+controls. Their range starts at 40000, so no existing control gets another
+number.
+
+[Arjun: one piece out of several commits, the whole history is in
+https://github.com/Trijal08/libcamera]
+
+diff --git a/include/libcamera/ipa/meson.build b/include/libcamera/ipa/meson.build
+index 3ee3ada3..1142313e 100644
+--- a/include/libcamera/ipa/meson.build
++++ b/include/libcamera/ipa/meson.build
+@@ -63,6 +63,7 @@ libcamera_ipa_headers += custom_target('core_ipa_serializer_h',
+ 
+ # Mapping from pipeline handler name to mojom file
+ pipeline_ipa_mojom_mapping = {
++    'exynos-becore': 'exynos-becore.mojom',
+     'ipu3': 'ipu3.mojom',
+     'mali-c55': 'mali-c55.mojom',
+     'rkisp1': 'rkisp1.mojom',
+diff --git a/include/libcamera/meson.build b/include/libcamera/meson.build
+index 30ea76f9..7b6cd24e 100644
+--- a/include/libcamera/meson.build
++++ b/include/libcamera/meson.build
+@@ -39,6 +39,7 @@ controls_map = {
+         'draft': 'control_ids_draft.yaml',
+         'rpi/pisp': 'control_ids_rpi.yaml',
+         'rpi/vc4': 'control_ids_rpi.yaml',
++        'exynos-becore': 'control_ids_exynos_becore.yaml',
+     },
+ 
+     'properties': {
+diff --git a/include/linux/videodev2.h b/include/linux/videodev2.h
+index b40b43d7..ac2c5db2 100644
+--- a/include/linux/videodev2.h
++++ b/include/linux/videodev2.h
+@@ -863,6 +863,11 @@ struct v4l2_pix_format {
+ #define V4L2_META_FMT_MALI_C55_PARAMS	v4l2_fourcc('C', '5', '5', 'P') /* ARM Mali-C55 Parameters */
+ #define V4L2_META_FMT_MALI_C55_3A_STATS        v4l2_fourcc('C', '5', '5', 'S') /* ARM Mali-C55 3A Statistics */
+ 
++/* Vendor specific - used for Google zumapro (Exynos ISPFE + BE-core) */
++#define V4L2_META_FMT_BECORE_PARAMS	v4l2_fourcc('B', 'E', 'C', 'P') /* zumapro BE-core Parameters */
++#define V4L2_META_FMT_ISPFE_STATS	v4l2_fourcc('I', 'F', 'E', 'S') /* zumapro ISPFE Statistics */
++#define V4L2_META_FMT_ISPFE_PARAMS	v4l2_fourcc('I', 'F', 'E', 'P') /* zumapro ISPFE Parameters */
++
+ /*
+  * Line-based metadata formats. Remember to update v4l_fill_fmtdesc() when
+  * adding new ones!
+diff --git a/meson.build b/meson.build
+index 82867f82..0089ec3b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -215,6 +215,7 @@ wanted_pipelines = get_option('pipelines')
+ arch_arm = ['arm', 'aarch64']
+ arch_x86 = ['x86', 'x86_64']
+ pipelines_support = {
++    'exynos-becore': arch_arm,
+     'imx8-isi':     arch_arm,
+     'ipu3':         arch_x86,
+     'mali-c55':     arch_arm,
+diff --git a/meson_options.txt b/meson_options.txt
+index 07847294..e9aa327c 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -53,6 +53,7 @@ option('pipelines',
+         choices : [
+             'all',
+             'auto',
++            'exynos-becore',
+             'imx8-isi',
+             'ipu3',
+             'mali-c55',
+diff --git a/src/libcamera/control_ranges.yaml b/src/libcamera/control_ranges.yaml
+index 6752eb98..8633f9f0 100644
+--- a/src/libcamera/control_ranges.yaml
++++ b/src/libcamera/control_ranges.yaml
+@@ -15,6 +15,8 @@ ranges:
+   rpi: 20000
+   # Controls for debug metadata
+   debug: 30000
+-  # Next range starts at 40000
++  # Google zumapro BE-core vendor controls
++  exynos_becore: 40000
++  # Next range starts at 50000
+ 
+ ...
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 4a0b9f58..bd17a78c 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -257,6 +257,7 @@ namespace {
+ 
+ static const SimplePipelineInfo supportedDevices[] = {
+ 	{ "dcmipp", {}, false },
++	{ "exynos-ispfe", {}, true },
+ 	{ "imx7-csi", { { "pxp", 1 } }, true },
+ 	{ "intel-ipu6", {}, true },
+ 	{ "intel-ipu7", {}, true },

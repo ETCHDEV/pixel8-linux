@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Trijal Saha <97483939+Trijal08@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 10:58:54 +0530
+Subject: [PATCH] ipa: libipa: camera_sensor_helper: Add IMX858 and S5KGNK
+
+Their gain law and black level.
+
+[Arjun: one piece out of several commits, the whole history is in
+https://github.com/Trijal08/libcamera]
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 20c42148..113b6089 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -722,6 +722,19 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx708", CameraSensorHelperImx708)
+ 
++class CameraSensorHelperImx858 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx858()
++	{
++		/* 64 at 10 bits, as read off the sensor's dark frames. */
++		blackLevel_ = 4096;
++		/* gain = 1024 / (1024 - code), the SMIA analogue gain model */
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx858", CameraSensorHelperImx858)
++
+ class CameraSensorHelperOv01a10 : public CameraSensorHelper
+ {
+ public:
+@@ -819,6 +832,18 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov5640", CameraSensorHelperOv5640)
+ 
++class CameraSensorHelperS5kgnk : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5kgnk()
++	{
++		blackLevel_ = 4096;
++		/* gain = code / 32 */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5kgnk", CameraSensorHelperS5kgnk)
++
+ class CameraSensorHelperOv5647 : public CameraSensorHelper
+ {
+ public:

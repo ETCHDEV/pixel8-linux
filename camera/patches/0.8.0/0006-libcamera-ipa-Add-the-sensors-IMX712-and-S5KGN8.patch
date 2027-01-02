@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Steffen Deusch <steffen@deusch.me>
+Date: Sat, 2 Jan 2027 10:58:54 +0530
+Subject: [PATCH] libcamera, ipa: Add the sensors IMX712 and S5KGN8
+
+Their delays, size of a pixel, gain law and black level.
+
+[Arjun: one piece out of several commits, the whole history is in
+https://github.com/Trijal08/libcamera]
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 359040ec..20c42148 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -690,6 +690,27 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx678", CameraSensorHelperImx678)
+ 
++class CameraSensorHelperImx712 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx712()
++	{
++		/*
++		 * From the vendor calibration: black level 64.02 in 10-bit
++		 * units, flat across analogue gain.
++		 *
++		 * Both confirmed on a Pixel 9a by sweeping the control over
++		 * its whole 0..960 range against a fixed scene: the measured
++		 * signal follows 1024 / (1024 - code) to within 2% at every
++		 * step, giving 16x at the maximum, and extrapolates to a
++		 * pedestal of 64 in 10-bit units.
++		 */
++		blackLevel_ = 4097;
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx712", CameraSensorHelperImx712)
++
+ class CameraSensorHelperImx708 : public CameraSensorHelper
+ {
+ public:
+@@ -887,6 +908,32 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov13858", CameraSensorHelperOv13858)
+ 
++class CameraSensorHelperS5kgn8 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5kgn8()
++	{
++		/*
++		 * Three sources agree on the gain law and none of them is a
++		 * measurement on this part: the sensor's own mode list writes
++		 * a CCS analogue_gain_code_max of 2048, Android reports the
++		 * camera's maximum analogue sensitivity as 64x, and s5kjn1,
++		 * the other Samsung part with a mainline driver, divides its
++		 * code by the same 32.
++		 *
++		 * The black level is the vendor's own, from this module's
++		 * calibration: 64.0178 to 64.0204 in 10-bit units across the
++		 * four channels at unity gain, flat enough that a scalar loses
++		 * nothing. That is the same 64.02 the IMX712s are given, and
++		 * the front end's own program agrees -- it subtracts 2049 in
++		 * the units where 32768 is one, against the ultrawide's 2048.
++		 */
++		blackLevel_ = 4097;
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5kgn8", CameraSensorHelperS5kgn8)
++
+ class CameraSensorHelperVd55g1 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 20cfd0bc..e7a7cc20 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -360,6 +360,53 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 2
+ 			},
+ 		} },
++		{ "imx712", {
++			.unitCellSize = { 1120, 1120 },
++			.testPatternModes = {},
++			/*
++			 * Measured on a Pixel 9a, by writing a control at a
++			 * known frame start and finding the first frame that
++			 * carries it. Analogue gain is two frames like
++			 * exposure, not one: both were stepped in both
++			 * directions and the frame that changed was the same
++			 * one every time. Horizontal blanking is read-only on
++			 * this sensor, so its delay is unobservable and never
++			 * exercised; it is given the same value as vertical
++			 * blanking, which is the same class of register.
++			 */
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
++		{ "s5kgn8", {
++			/*
++			 * 6.4 x 4.8 mm over the 4000x3000 readout this driver
++			 * runs, which the phone reports as the sensor's own
++			 * physical size and pixel array. The part is
++			 * quad-Bayer with 0.8 um photosites; 1.6 um is the
++			 * binned cell, which is what comes out.
++			 */
++			.unitCellSize = { 1600, 1600 },
++			.testPatternModes = {},
++			/*
++			 * Not measured on this part. Exposure and both gains
++			 * are written under one grouped-parameter hold and
++			 * take effect at the next frame boundary the sensor
++			 * latches, which is the same two-frame shape as every
++			 * other sensor here; the IMX712's was measured and is
++			 * two. Horizontal blanking is read-only, so its delay
++			 * is unobservable and never exercised.
++			 */
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "imx708", {
+ 			.unitCellSize = { 1400, 1400 },
+ 			.testPatternModes = {
