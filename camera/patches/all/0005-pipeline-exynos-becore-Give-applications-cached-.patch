@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arjun Talekar <ETCHDEV@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 13:07:32 +0530
+Subject: [PATCH] pipeline: exynos-becore: Give applications cached buffers
+
+The buffers of the driver are not cached. An application that converts the
+picture itself, like the camera of KDE, needed 410 to 870 ms for one of
+1920x1440 and showed 1.6 pictures a second. With cached memory the same loop
+takes 12 to 21 ms.
+
+Take the buffers from the system heap or from udmabuf, which the user who is
+logged in may open, and from the driver as before if there is neither. Not
+every application says when it reads, so do it for them for each picture.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ .../pipeline/exynos-becore/exynos-becore.cpp  | 41 ++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp b/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
+index 5bd4d7cc..0a3ff01b 100644
+--- a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
++++ b/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
+@@ -74,6 +74,8 @@
+ #include "libcamera/internal/converter/converter_exynos_gdc.h"
+ #include "libcamera/internal/delayed_controls.h"
+ #include "libcamera/internal/device_enumerator.h"
++#include "libcamera/internal/dma_buf_allocator.h"
++#include "libcamera/internal/formats.h"
+ #include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/global_configuration.h"
+ #include "libcamera/internal/media_device.h"
+@@ -1351,6 +1353,13 @@ void ExynosBECoreCameraData::completeFrame(std::map<unsigned int, FrameInfo>::it
+ 
+ 	frames_.erase(it);
+ 
++	/*
++	 * The picture went past the CPU's caches, and not every application
++	 * says that it is about to read. A buffer that is not cached ignores
++	 * this.
++	 */
++	DmaSyncer(image->planes()[0].fd, DmaSyncer::SyncType::Read);
++
+ 	pipe->completeBuffer(request, image);
+ 	pipe->completeRequest(request);
+ 
+@@ -2287,9 +2296,37 @@ int PipelineHandlerExynosBECore::exportFrameBuffers(Camera *camera,
+ 						    std::vector<std::unique_ptr<FrameBuffer>> *buffers)
+ {
+ 	ExynosBECoreCameraData *data = cameraData(camera)->active_;
+-	unsigned int count = data->activeStream()->configuration().bufferCount;
++	const StreamConfiguration &cfg = data->activeStream()->configuration();
++	const PixelFormatInfo &info = PixelFormatInfo::info(cfg.pixelFormat);
++
++	/*
++	 * The driver's own buffers are not cached. An application that reads
++	 * them byte by byte, as software conversion does, then gets less than
++	 * two pictures a second.
++	 */
++	DmaBufAllocator allocator(DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap |
++				  DmaBufAllocator::DmaBufAllocatorFlag::UDmaBuf);
++	if (!allocator.isValid() || !info.isValid())
++		return data->activeDevice()->exportBuffers(cfg.bufferCount, buffers);
++
++	std::vector<unsigned int> planes;
++	unsigned int size = 0;
++	for (unsigned int i = 0; i < info.numPlanes(); i++) {
++		planes.push_back(info.planeSize(cfg.size.height, i, cfg.stride));
++		size += planes.back();
++	}
++	if (size < cfg.frameSize)
++		planes.back() += cfg.frameSize - size;
++
++	int ret = allocator.exportBuffers(cfg.bufferCount, planes, buffers);
++	if (ret < 0)
++		return data->activeDevice()->exportBuffers(cfg.bufferCount, buffers);
++
++	/* What clearing them left in the caches must not land on a picture */
++	for (const std::unique_ptr<FrameBuffer> &buffer : *buffers)
++		DmaSyncer(buffer->planes()[0].fd, DmaSyncer::SyncType::Write);
+ 
+-	return data->activeDevice()->exportBuffers(count, buffers);
++	return ret;
+ }
+ 
+ int PipelineHandlerExynosBECore::start(Camera *camera,

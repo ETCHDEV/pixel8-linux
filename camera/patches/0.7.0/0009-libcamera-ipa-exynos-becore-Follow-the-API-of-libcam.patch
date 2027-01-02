@@ -916,8 +916,10 @@ diff --git a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp b/src/libcam
 index 5bd4d7cc..94dabff1 100644
 --- a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
 +++ b/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
-@@ -76,12 +76,12 @@
+@@ -76,14 +76,14 @@
  #include "libcamera/internal/device_enumerator.h"
+ #include "libcamera/internal/dma_buf_allocator.h"
+ #include "libcamera/internal/formats.h"
  #include "libcamera/internal/framebuffer.h"
  #include "libcamera/internal/global_configuration.h"
 +#include "libcamera/internal/ipa_manager.h"
@@ -930,7 +932,7 @@ index 5bd4d7cc..94dabff1 100644
  #include "libcamera/internal/yaml_parser.h"
  
  namespace libcamera {
-@@ -182,11 +182,11 @@ const char *locationName(const ControlList &props)
+@@ -184,11 +184,11 @@ const char *locationName(const ControlList &props)
  		return nullptr;
  
  	switch (*location) {
@@ -945,7 +947,7 @@ index 5bd4d7cc..94dabff1 100644
  		return "external";
  	default:
  		return nullptr;
-@@ -516,7 +516,7 @@ public:
+@@ -518,7 +518,7 @@ public:
  	}
  
  	std::unique_ptr<CameraConfiguration>
@@ -954,7 +956,7 @@ index 5bd4d7cc..94dabff1 100644
  	int configure(Camera *camera, CameraConfiguration *config) override;
  
  	int exportFrameBuffers(Camera *camera, Stream *stream,
-@@ -1070,7 +1070,7 @@ void ExynosBECoreCameraData::setFrameLimits(const ControlList &controls)
+@@ -1072,7 +1072,7 @@ void ExynosBECoreCameraData::setFrameLimits(const ControlList &controls)
  
  int ExynosBECoreCameraData::loadIPA()
  {
@@ -963,7 +965,7 @@ index 5bd4d7cc..94dabff1 100644
  	if (!ipa_)
  		return -ENOENT;
  
-@@ -1125,9 +1125,9 @@ int ExynosBECoreCameraData::loadIPA()
+@@ -1127,9 +1127,9 @@ int ExynosBECoreCameraData::loadIPA()
  	Size sensorSize = sensor_->resolution();
  	File file(tuningFile);
  	if (file.open(File::OpenModeFlag::ReadOnly)) {
@@ -975,7 +977,7 @@ index 5bd4d7cc..94dabff1 100644
  			       : std::nullopt;
  
  		if (size && size->size() == 2)
-@@ -1931,7 +1931,7 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
+@@ -1933,7 +1933,7 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
  
  std::unique_ptr<CameraConfiguration>
  PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
@@ -984,7 +986,7 @@ index 5bd4d7cc..94dabff1 100644
  {
  	ExynosBECoreCameraData *data = cameraData(camera);
  	std::unique_ptr<CameraConfiguration> config =
-@@ -2800,7 +2800,7 @@ int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
+@@ -2802,7 +2802,7 @@ int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
  
  	std::vector<IPABuffer> ipaBuffers;
  	for (auto [i, buffer] : utils::enumerate(paramsBuffers_)) {
@@ -993,7 +995,7 @@ index 5bd4d7cc..94dabff1 100644
  
  		buffer->setCookie(i);
  		ipaBuffers.emplace_back(buffer->cookie(),
-@@ -2810,7 +2810,7 @@ int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
+@@ -2812,7 +2812,7 @@ int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
  	}
  
  	for (auto [i, buffer] : utils::enumerate(frontParamsBuffers_)) {
@@ -1002,7 +1004,7 @@ index 5bd4d7cc..94dabff1 100644
  
  		buffer->setCookie(i + frontParamsCookieBase);
  		ipaBuffers.emplace_back(buffer->cookie(),
-@@ -2832,7 +2832,7 @@ int ExynosBECoreCameraData::allocateStatsBuffers(unsigned int count)
+@@ -2834,7 +2834,7 @@ int ExynosBECoreCameraData::allocateStatsBuffers(unsigned int count)
  
  	std::vector<IPABuffer> ipaBuffers;
  	for (auto [i, buffer] : utils::enumerate(statsBuffers_)) {
@@ -1011,7 +1013,7 @@ index 5bd4d7cc..94dabff1 100644
  
  		/* Distinct from the parameters buffers', which start at zero. */
  		buffer->setCookie(i + statsCookieBase);
-@@ -2850,7 +2850,7 @@ void ExynosBECoreCameraData::freeStatsBuffers()
+@@ -2852,7 +2852,7 @@ void ExynosBECoreCameraData::freeStatsBuffers()
  {
  	std::vector<IPABuffer> ipaBuffers;
  	for (const std::unique_ptr<FrameBuffer> &buffer : statsBuffers_) {
@@ -1020,7 +1022,7 @@ index 5bd4d7cc..94dabff1 100644
  
  		ipaBuffers.emplace_back(buffer->cookie(),
  					std::vector<FrameBuffer::Plane>{
-@@ -2868,7 +2868,7 @@ void ExynosBECoreCameraData::freeParamsBuffers()
+@@ -2870,7 +2870,7 @@ void ExynosBECoreCameraData::freeParamsBuffers()
  	std::vector<IPABuffer> ipaBuffers;
  	for (const auto *pool : { &paramsBuffers_, &frontParamsBuffers_ }) {
  		for (const std::unique_ptr<FrameBuffer> &buffer : *pool) {
@@ -1029,7 +1031,7 @@ index 5bd4d7cc..94dabff1 100644
  
  			ipaBuffers.emplace_back(buffer->cookie(),
  						std::vector<FrameBuffer::Plane>{
-@@ -3005,19 +3005,19 @@ void PipelineHandlerExynosBECore::groupLenses(
+@@ -3007,19 +3007,19 @@ void PipelineHandlerExynosBECore::groupLenses(
  {
  	const GlobalConfiguration &configuration =
  		cameraManager()->_d()->configuration();
@@ -1053,7 +1055,7 @@ index 5bd4d7cc..94dabff1 100644
  
  			auto it = std::find_if(cameras.begin(), cameras.end(),
  					       [&](const auto &camera) {
-@@ -3039,7 +3039,7 @@ void PipelineHandlerExynosBECore::groupLenses(
+@@ -3041,7 +3041,7 @@ void PipelineHandlerExynosBECore::groupLenses(
  			(*it)->centre_[1] = (*centre)[1];
  			(*it)->sensitivity_ = entry["sensitivity"].get<double>(1.0);
  
