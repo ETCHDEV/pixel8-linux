@@ -35,7 +35,7 @@ is() { tr '\0' '\n' 2>/dev/null < /proc/device-tree/compatible | grep -qx "$1"; 
 the_phone() {
 	[ "$(id -u)" = 0 ] || stop "please run this as root, with sudo"
 	if ! is google,shiba; then
-		! is google,gs301 || stop "only the Pixel 8 is supported. The Pixel 8 Pro and 8a need other numbers for the speakers and the heat"
+		! is google,gs301 || stop "only the Pixel 8 is supported. Nobody has tried this on a Pixel 8 Pro or 8a, and their speakers would stay quiet"
 		stop "this is not a Pixel 8 with a mainline kernel"
 	fi
 	have systemctl || stop "this needs systemd"

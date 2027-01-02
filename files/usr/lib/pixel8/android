@@ -3,6 +3,10 @@
 R=${PIXEL8_ROOT:-}
 FW_PATH=$R/sys/module/firmware_class/parameters/path
 
+# The name of this phone in the names of its files: shiba, husky or akita
+CODE=$(tr '\0' '\n' 2>/dev/null < "$R/proc/device-tree/compatible" | sed -n 's/^google,\([a-z0-9]*\)$/\1/p' | head -n 1)
+CODE=${CODE:-shiba}
+
 # The slot that runs comes first
 slots() {
 	slot=$(sed -n 's/^androidboot.slot_suffix = "\(.*\)"$/\1/p' "$R/proc/bootconfig" 2>/dev/null | head -n 1)

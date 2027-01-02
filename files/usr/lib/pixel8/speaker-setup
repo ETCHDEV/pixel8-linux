@@ -1,10 +1,15 @@
 #!/bin/sh
-# Speaker level of the Pixel 8 as Android has it (mixer_paths_aidl.xml). It runs each time the sound card appears.
+# Speaker level as Android has it on this phone (mixer_paths_aidl.xml). It runs each time the sound card appears.
+#
+#   speaker-setup [GAIN]      with another gain, 17 at most
 #
 # The gain stays at 0 until the protection firmware of both amplifiers runs and has the factory calibration of this phone:
 # without that the firmware does not know how warm the voice coils get. Do not raise the gain anywhere else.
+# Nobody has tried the speakers of the Pixel 8 Pro and 8a, and a wrong level can destroy them. They stay quiet without GAIN.
 CAL=${PIXEL8_ROOT:-}/var/lib/pixel8/speaker.cal
-GAIN=${1:-17}
+LEVELS=${PIXEL8_ROOT:-}/var/lib/pixel8/android/mixer_paths_aidl.xml	# firmware-setup copies it
+MOST=17
+GAIN=${1:-}
 
 get() { amixer -c aocaudio cget "name=$1" >/dev/null 2>&1; }
 ctl() { amixer -q -c aocaudio cset "name=$1" "$2" >/dev/null 2>&1; }
@@ -15,6 +20,24 @@ command -v amixer >/dev/null || { echo "amixer (alsa-utils) is missing, the spea
 # A stored state of the mixer can have a gain already
 quiet
 get "Analog PCM Volume" || { echo "the sound card is not there yet. This runs again when it comes"; exit 0; }
+
+# The level for everything is next to the paths in the file. Those have lower ones for other uses
+level() {
+	python3 - "$LEVELS" 2>/dev/null <<'P'
+import sys, xml.etree.ElementTree as xml
+levels = {c.get('name'): int(c.get('value')) for c in xml.parse(sys.argv[1]).getroot().findall('ctl') if 'AMP PCM Gain' in c.get('name', '')}
+print(min(levels['AMP PCM Gain'], levels['R AMP PCM Gain']))
+P
+}
+if [ -z "$GAIN" ]; then
+	tr '\0' '\n' 2>/dev/null < "${PIXEL8_ROOT:-}/proc/device-tree/compatible" | grep -qx google,shiba ||
+		{ echo "nobody has tried the speakers of this phone, they stay quiet"; exit 0; }
+	GAIN=$(level)
+	case $GAIN in "" | *[!0-9]*) echo "Android's level of the speakers is not known here, so it is $MOST as on other Pixel 8"; GAIN=$MOST ;; esac
+	[ "$GAIN" -le $MOST ] || GAIN=$MOST
+fi
+case $GAIN in *[!0-9]* | ???*) fail "the gain has to be a number up to $MOST" ;; esac
+[ "$GAIN" -le $MOST ] || fail "the gain has to be $MOST at most"
 
 [ -s "$CAL" ] || fail "there is no calibration of the speakers"
 # shellcheck disable=SC2046 # one word for each byte

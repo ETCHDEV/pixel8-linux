@@ -111,6 +111,9 @@ class Phone(unittest.TestCase):
         """Another one, for this test only."""
         write_tool(f'{self.root}/bin/{name}', text)
 
+    def phone(self, name):
+        self.put('/proc/device-tree/compatible', f'google,{name}\0google,gs301-{name}\0google,gs301\0')
+
     def put(self, path, data='', age=None):
         path = self.root + path
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -147,6 +150,7 @@ class Firmware(Phone):
 
     def setUp(self):
         super().setUp()
+        self.phone('shiba')
         self.vendor('vendor_a')
         for f in 'sensors/registry/tmd3719_als_fac_cal.reg', 'sensors/registry/icm45631_accel_fac_cal.reg', 'audio/speaker.cal':
             self.put('/fs/persist/' + f, 'of this phone ' + f)
@@ -163,6 +167,14 @@ class Firmware(Phone):
             self.put(v + 'firmware/' + f, f'{name} {f}')
         for f in 'shiba_common.reg', 'shiba_dvt.reg', 'append/motion_state.reg', 'append/power.reg':
             self.put(v + 'etc/sensors/registry/' + f, f)
+        for f in self.NUMBERS:
+            self.put(v + 'etc/' + f, f'{name} {f}')
+
+    NUMBERS = 'thermal_info_config.json', 'mixer_paths_aidl.xml'
+
+    def numbers(self):
+        """Android's files with numbers that are here now."""
+        return [(self.get(f'{VAR}/android/{f}') or b'').decode() for f in self.NUMBERS]
 
     def tables(self, *tables, **more):
         if os.path.lexists(self.root + '/dev/disk/by-partlabel/super'):
@@ -186,6 +198,83 @@ class Firmware(Phone):
         self.assertIn('detach', self.log())
         self.assertIn('ims.db is missing', self.said)
         self.assertEqual(glob.glob(self.root + '/lib/firmware/**/*.new', recursive=True), [])
+
+    def test_numbers_of_android(self):
+        self.assertEqual(self.setup(), 0, self.said)
+        self.assertEqual(self.numbers(), ['vendor_a ' + f for f in self.NUMBERS])
+
+    def test_numbers_for_a_phone_that_is_set_up_already(self):
+        """Once, and nothing else is looked at or copied again."""
+        self.setup()
+        self.put(MODEM + '/carrierconfig/ims.db', 'made')
+        shutil.rmtree(self.root + VAR + '/android')
+        os.unlink(self.root + VAR + '/android-done')
+        self.put('/fs/vendor_a/firmware/aoc.bin', 'newer')
+        self.put('/log')
+        self.assertEqual(self.setup(), 0, self.said)
+        self.assertEqual(self.numbers(), ['vendor_a ' + f for f in self.NUMBERS])
+        self.assertEqual((self.get('/lib/firmware/google/zuma/aoc.bin'), self.log().count('mount'), self.get('/mounts')), (b'vendor_a aoc.bin', 1, b''))
+        self.put('/log')
+        self.assertEqual((self.setup(), self.said, self.log()), (0, '', ''))
+
+    def test_numbers_that_cannot_be_written_now(self):
+        self.tool('install', """for last; do :; done; case $last in */mixer*) [ -e $P/space ] || exit 1;; esac; exec /usr/bin/install "$@" """)
+        self.assertEqual(self.setup(), 0, self.said)
+        self.assertIn('mixer_paths_aidl.xml cannot be copied', self.said)
+        self.put('/space')
+        self.setup()
+        self.assertEqual(self.numbers(), ['vendor_a ' + f for f in self.NUMBERS])
+
+    def test_android_without_numbers(self):
+        os.unlink(self.root + '/fs/vendor_a/etc/' + self.NUMBERS[0])
+        self.assertEqual(self.setup(), 0, self.said)
+        self.assertIn('going on without vendor/etc/' + self.NUMBERS[0], self.said)
+        self.assertEqual(self.numbers(), ['', 'vendor_a ' + self.NUMBERS[1]])
+        self.put(MODEM + '/carrierconfig/ims.db', 'made')
+        self.put('/log')
+        self.assertEqual((self.setup(), self.said, self.log()), (0, '', ''))
+
+    def test_numbers_when_android_is_gone(self):
+        """A phone that is set up does not wait for it at every start."""
+        def no_vendor():
+            self.tables({}, {})
+
+        def no_super():
+            os.unlink(self.root + '/dev/disk/by-partlabel/super')
+        self.setup()
+        self.put(MODEM + '/carrierconfig/ims.db', 'made')
+        for gone in no_vendor, no_super:
+            with self.subTest(gone.__name__):
+                os.unlink(self.root + VAR + '/android-done')
+                gone()
+                self.assertEqual(self.setup(), 0, self.said)
+                self.put('/slept')
+                self.put('/log')
+                self.assertEqual((self.setup(), self.said, self.log(), self.get('/slept')), (0, '', '', b''))
+
+    def test_numbers_when_vendor_cannot_be_mounted(self):
+        self.setup()
+        os.unlink(self.root + VAR + '/android-done')
+        shutil.rmtree(self.root + VAR + '/android')
+        self.put('/fs/vendor_a.type', 'not known')
+        self.setup()
+        self.put('/fs/vendor_a.type', 'erofs')
+        self.setup()
+        self.assertEqual(self.numbers(), ['vendor_a ' + f for f in self.NUMBERS])
+
+    def test_names_for_each_phone(self):
+        for name in 'shiba', 'husky', 'akita':
+            with self.subTest(name):
+                shutil.rmtree(self.root + '/lib/firmware')
+                shutil.rmtree(self.root + VAR, ignore_errors=True)
+                os.makedirs(self.root + '/lib/firmware')
+                self.phone(name)
+                self.assertEqual(self.setup(), 0, self.said)
+                spk = '/lib/firmware/cirrus/cs35l41-dsp1-spk-prot-' + name
+                self.assertEqual([self.get(spk + end) for end in ('.wmfw', '.bin', '-r.bin')],
+                                 [b'vendor_a cs35l41-dsp1-spk-prot.wmfw', b'vendor_a cs35l41-dsp1-spk-prot.bin', b'vendor_a R-cs35l41-dsp1-spk-prot.bin'])
+                self.assertEqual(self.get(f'/lib/firmware/google/usf/{name}/append/power.reg'), b'append/power.reg')
+                self.assertEqual(len(glob.glob(self.root + '/lib/firmware/google/usf/*')), 2)
 
     def test_later_starts_do_nothing(self):
         self.setup()
@@ -722,9 +811,24 @@ case $last in */nix/*) exit 1;; esac; exec /bin/ln "$@"''')
 class Speaker(Phone):
     def setUp(self):
         super().setUp()
+        self.phone('shiba')
+        self.levels()
         self.put('/card')
         self.put('/firmware-loaded')
         self.put(VAR + '/speaker.cal', bytes(range(48)))
+
+    def levels(self, top=17, bottom=17):
+        """A made-up file, with other levels in the paths."""
+        self.put(VAR + '/android/mixer_paths_aidl.xml', f"""<?xml version="1.0" encoding="utf-8"?>
+<mixer>
+  <!-- <ctl name="AMP PCM Gain" value="3" /> -->
+  <path name="first"><ctl name="AMP PCM Gain" value="5" /><ctl name="R AMP PCM Gain" value="5" /></path>
+  <ctl name="Other" value="On" />
+  <ctl name="AMP PCM Gain" value="{top}" />
+  <ctl name="R AMP PCM Gain" value="{bottom}" />
+  <path name="last"><ctl name="AMP PCM Gain" value="4" /><ctl name="R AMP PCM Gain" value="4" /></path>
+</mixer>
+""")
 
     def mixer(self):
         return [line.split('=', 1) for line in (self.get('/mixer') or b'').decode().splitlines()]
@@ -742,6 +846,48 @@ class Speaker(Phone):
             'DSP1 Protection cd CAL_R': '0,0,1,0', 'DSP1 Protection cd CAL_STATUS': '0,0,0,1', 'DSP1 Protection cd CAL_CHECKSUM': '0,0,9,8',
             'DSP1 Protection cd CAL_AMBIENT': '0,0,0,12', 'R DSP1 Protection cd CAL_R': '0,0,25,24', 'R DSP1 Protection cd CAL_STATUS': '0,0,0,1',
             'R DSP1 Protection cd CAL_CHECKSUM': '0,0,33,32', 'R DSP1 Protection cd CAL_AMBIENT': '0,0,0,36'})
+
+    def last_gains(self, *args):
+        self.put('/mixer')
+        self.code = self.run_it('speaker-setup', *args)
+        self.assertEqual(self.mixer()[:2], [['Analog PCM Volume', '0'], ['R Analog PCM Volume', '0']])
+        return [x[-1] for x in self.gains()]
+
+    def test_level_of_android(self):
+        for top, bottom, gain in (17, 17, 17), (15, 15, 15), (15, 12, 12), (20, 20, 17), (0, 17, 0), ('99999999999999999999',) * 2 + (17,):
+            with self.subTest((top, bottom)):
+                self.levels(top, bottom)
+                self.assertEqual(self.last_gains(), [gain] * 2)
+                self.assertEqual((self.code, 'not known' in self.said), (0, False), self.said)
+
+    def test_no_level_of_android(self):
+        name = VAR + '/android/mixer_paths_aidl.xml'
+        for text in None, '', '<mixer>', '<mixer/>', '<mixer><path><ctl name="AMP PCM Gain" value="6"/><ctl name="R AMP PCM Gain" value="6"/></path></mixer>', \
+                '<mixer><ctl name="AMP PCM Gain" value="9"/></mixer>', '<mixer><ctl name="AMP PCM Gain" value="x"/><ctl name="R AMP PCM Gain"/></mixer>':
+            with self.subTest(text):
+                os.unlink(self.root + name)
+                if text is not None:
+                    self.put(name, text)
+                self.assertEqual(self.last_gains(), [17, 17])
+                self.assertIn('not known here, so it is 17', self.said)
+                self.put(name)
+
+    def test_speakers_that_nobody_has_tried(self):
+        for name in 'husky', 'akita', 'gs301-shiba':
+            with self.subTest(name):
+                self.phone(name)
+                self.assertEqual((self.last_gains(), self.code, len(self.mixer())), ([0, 0], 0, 2))
+                self.assertIn('they stay quiet', self.said)
+                self.assertEqual(self.last_gains('5'), [5, 5])
+        os.unlink(self.root + '/proc/device-tree/compatible')
+        self.assertEqual(self.last_gains(), [0, 0])
+        os.unlink(self.root + VAR + '/speaker.cal')
+        self.assertEqual(self.last_gains('5'), [0, 0])
+
+    def test_gain_of_the_user(self):
+        for gain, is_set in ('12', 12), ('17', 17), ('18', 0), ('20', 0), ('100', 0), ('-1', 0), ('x', 0), ('99999999999999999999', 0):
+            with self.subTest(gain):
+                self.assertEqual((self.last_gains(gain), self.code), ([is_set] * 2, 0 if is_set else 1))
 
     def test_no_card_yet(self):
         os.unlink(self.root + '/card')

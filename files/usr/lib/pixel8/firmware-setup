@@ -17,7 +17,8 @@ MODEM=$FW/samsung/s5300
 MARK=$D/firmware-2-done		# the first version did not have the files of the modem
 OURS=$D/firmware-files		# checksum, size and name of what was copied here
 CALIBRATED=$D/calibration-done
-FAC=$FW/google/usf/fac_cal; REG=$FW/google/usf/shiba
+NUMBERED=$D/android-done	# Android's numbers for heat and speakers, in android/
+FAC=$FW/google/usf/fac_cal; REG=$FW/google/usf/$CODE
 # A file with nothing but zeros is no calibration
 filled() { [ -s "$1" ] && [ $(($(tr -d '\000' < "$1" | wc -c))) != 0 ]; }
 have_cal() { filled "$D/speaker.cal" && [ -n "$(ls "$FAC"/*_fac_cal.reg 2>/dev/null)" ]; }
@@ -184,8 +185,19 @@ gpu_there() {
 }
 gpu_link() { mkdir -p "$FW/${GPU%/*}" && install -m644 "$ANDROIDS" "$R$LINK" && ln -sfn $LINK "$FW/$GPU"; }
 
+# Two files with Android's numbers, for thermal and speaker-setup. Without them those have their own, so it is enough to look
+# once if Android does not have them
+numbers() {
+	for f in thermal_info_config.json mixer_paths_aidl.xml; do
+		[ -f "$W/vendor/etc/$f" ] || { say "going on without vendor/etc/$f"; continue; }
+		copy "$W/vendor/etc/$f" "$D/android/$f" || { say "vendor/etc/$f cannot be copied, the next start tries again"; return; }
+	done
+	sync; : > "$NUMBERED"
+}
+
 from_vendor() {
 	V=$W/vendor/firmware
+	[ -e "$NUMBERED" ] || numbers
 	if [ -n "$NEED_GPU" ]; then
 		g=; for f in "$V"/mali_csffw.bin "$V"/mali_csffw-r*.bin; do [ ! -s "$f" ] || g=$f; done	# the newest is the last
 		if [ -n "$g" ] && copy "$g" "$ANDROIDS" && gpu_link; then
@@ -205,8 +217,8 @@ from_vendor() {
 	maybe "$V/bcmdhd_txcap.blob_4398_d0" "$N.txcap_blob"
 	put "$V/brcm/BCM.hcd" "$FW/brcm/BCM.hcd"
 	C=$FW/cirrus/cs35l41-dsp1-spk-prot
-	put "$V/cs35l41-dsp1-spk-prot.wmfw" "$C-shiba.wmfw"; put "$V/cs35l41-dsp1-spk-prot.bin" "$C-shiba.bin"
-	put "$V/R-cs35l41-dsp1-spk-prot.bin" "$C-shiba-r.bin"
+	put "$V/cs35l41-dsp1-spk-prot.wmfw" "$C-$CODE.wmfw"; put "$V/cs35l41-dsp1-spk-prot.bin" "$C-$CODE.bin"
+	put "$V/R-cs35l41-dsp1-spk-prot.bin" "$C-$CODE-r.bin"
 	all "$V" "cs40l26*" "$FW"
 	put "$V/aoc.bin" "$FW/google/zuma/aoc.bin"
 	maybe "$V/mfc_fw.bin" "$FW/google/zuma/mfc_fw.bin"
@@ -254,7 +266,7 @@ if ! gpu_there; then
 	elif [ ! -e "$D/no-gpu-firmware" ]; then NEED_GPU=yes; fi	# if Android has none, do not look each time
 fi
 [ -e "$CALIBRATED" ] || ! have_cal || : > "$CALIBRATED"
-if [ ! -e "$MARK" ] || [ ! -e "$CALIBRATED" ] || [ -n "$NEED_GPU" ]; then
+if [ ! -e "$MARK" ] || [ ! -e "$CALIBRATED" ] || [ ! -e "$NUMBERED" ] || [ -n "$NEED_GPU" ]; then
 	wait_for_them
 
 	# The calibration first: the sensors start as soon as they have their firmware, and do not look for this again
@@ -269,8 +281,10 @@ if [ ! -e "$MARK" ] || [ ! -e "$CALIBRATED" ] || [ -n "$NEED_GPU" ]; then
 		! have_cal || { sync; : > "$CALIBRATED"; }
 		filled "$D/speaker.cal" || say "no speaker calibration found, the speakers stay quiet"
 	fi
-	if [ ! -e "$MARK" ] || [ -n "$NEED_GPU" ]; then
-		! logical vendor firmware || from_vendor
+	if [ ! -e "$MARK" ] || [ ! -e "$NUMBERED" ] || [ -n "$NEED_GPU" ]; then
+		if logical vendor firmware; then from_vendor
+		# The firmware is here and Android is gone, so do not look for the numbers each time
+		elif [ -e "$MARK" ] && { [ -z "$UNREAD" ] || [ ! -e "$R/dev/disk/by-partlabel/super" ]; }; then : > "$NUMBERED"; fi
 		release
 	fi
 	[ -e "$MARK" ] && say "the firmware is in place" || say "the firmware is not complete, the next start tries again"

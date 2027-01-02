@@ -5,6 +5,7 @@ import glob
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import re
 import shutil
@@ -303,9 +304,8 @@ class Thermal(Test):
 
     def setUp(self):
         super().setUp()
-        self.m = self.load('thermal')
+        self.phone('google,shiba')
         self.off = []
-        self.m.turn_off = lambda: self.off.append(1)
         for i, n in enumerate(self.ZONES):
             self.put(f'/sys/class/thermal/thermal_zone{i}/type', 'max170xx_battery' if n == 'battery' else n + '-thermal')
         self.heat(30)
@@ -313,6 +313,13 @@ class Thermal(Test):
             d = f'/sys/devices/system/cpu/cpu{n}/cpufreq/'
             self.put(d + 'scaling_available_frequencies', ' '.join(str(x * 100) for x in range(1, 21)))
             self.put(d + 'scaling_max_freq', 2000)
+
+    def phone(self, name):
+        """The program as it starts on this phone."""
+        self.m = self.load('thermal')
+        self.m.FILE, self.m.COMPATIBLE = self.root + '/android.json', self.root + '/compatible'
+        self.m.turn_off = lambda: self.off.append(1)
+        self.put('/compatible', name + '\0google,gs301\0')
 
     def heat(self, t, only=None):
         for i, n in enumerate(self.ZONES):
@@ -495,8 +502,201 @@ class Thermal(Test):
     def test_no_sensors(self):
         shutil.rmtree(self.root + '/sys/class/thermal')
         self.assertEqual(self.go(1000), 'ended')
-        self.assertEqual(self.out.getvalue().count('\n'), 1)
+        self.assertEqual(self.out.getvalue().count('\n'), 2)     # the other one is about Android's file
         self.assertEqual(self.go(1000, '--wait'), 'running')
+
+    # Android's file. This one is made up from the numbers in the program
+
+    SENSORS = ('north_therm', 'cam_therm', 'soc_therm', 'charge_therm', 'disp_therm', 'battery', 'neutral_therm', 'quiet_therm', 'usb_pwr_therm')
+
+    def file(self):
+        m, none = self.m, 'NaN'
+
+        def seven(first, *values, rest=none):
+            return ([none] * first + list(values) + [rest] * 7)[:7]
+
+        def highest(name, spots):
+            subs = [dict(Name=f'{name}-SUB-{i}', Formula='WEIGHTED_AVG', Combination=list(self.SENSORS), Coefficient=list(ws),
+                         Offset=round(off * 1000), Multiplier=0.001) for i, (ws, off) in enumerate(spots)]
+            return subs + [dict(Name=name, Formula='MAXIMUM', Combination=[s['Name'] for s in subs], Coefficient=[1.0] * len(subs), Multiplier=0.001)]
+
+        def limit(name, hot, first, **devices):
+            """The control begins at the second of the temperatures, which is the first one that counts."""
+            return dict(Name=name, Formula='MAXIMUM', Combination=['VIRTUAL-SKIN'], Coefficient=[1], HotThreshold=hot, HotHysteresis=[0.0] + [m.COOLER] * 6,
+                        PIDInfo=dict(S_Power=seven(first, 500)), BindedCdevInfo=[dict(CdevRequest=d.replace('_', '-'), **b) for d, b in devices.items()])
+
+        cdevs = [d.replace('-', '_') for d in m.DEVICES]
+        sensors = [dict(Name=n) for n in self.SENSORS if n != 'battery'] + [dict(Name='battery', HotThreshold=seven(6, str(m.BATTERY_OFF)))]
+        case, charge = highest('VIRTUAL-SKIN', m.SPOTS), highest('VIRTUAL-SKIN-CHARGE', m.CHARGE_SPOTS)
+        case[-1]['HotThreshold'] = seven(6, m.CASE_OFF)
+        sensors += case + charge
+        for name, (temp, steps) in zip(m.STEPWISE, m.LIMITS):
+            sensors.append(limit(name, seven(1, temp - 2, temp), 2, tpu_cooling=dict(CdevCeiling=[9] * 7), **{
+                d: dict(CdevCeiling=[0] + [n] * 6, MaxThrottleStep=s) for d, n, s in zip(cdevs[:3], steps, m.STEP)}))
+        gpu = m.LIMITS[3:]
+        sensors[-1] = limit('VIRTUAL-SKIN-GPU', seven(1, 43.0, *(t for t, _ in gpu)), 2, thermal_gpufreq_0=dict(
+            CdevCeiling=[0, 8] + [s[3] for _, s in gpu] + [11, 11]))
+        sensors[-1]['HotHysteresis'][3] = 1.4
+        sensors.append(limit('VIRTUAL-SKIN-SOC', seven(1, 37, 43, 45, 46.5, m.AT_ONCE, 55), 3, **{
+            d: dict(LimitInfo=[0] * 5 + [n] * 2, CdevCeiling=[0] + [n] * 6, MaxThrottleStep=s) for d, n, s in zip(cdevs, m.LIMITS[-1][1], m.STEP)}))
+        sensors.append(dict(
+            Name='VIRTUAL-SKIN-CHARGE-WIRED', Formula='WEIGHTED_AVG', Combination=['VIRTUAL-SKIN-CHARGE'], Coefficient=['NO_WLC'],
+            HotThreshold=seven(1, m.CHARGE_FROM, m.TARGET, 41, m.CHARGE_SLOW, m.CHARGE_OFF, 55), HotHysteresis=[0, 1.9, 3.9, 2.9, m.SLOW_COOLER, 1.9, 1.9],
+            BindedCdevInfo=[dict(CdevRequest='chg_mdis', CdevCeiling=[0, 25, 25, 25, 26, 26, 26], LimitInfo=[0, 0, 1, 1, 1, 26, 26])],
+            PIDInfo=dict(S_Power=seven(2, m.BASE), K_Po=seven(2, str(m.PER_DEGREE)), K_I=seven(2, m.SUM), I_Max=seven(2, m.SUM_MOST))))
+        return dict(Sensors=sensors)
+
+    def android(self, change=lambda config, sensors: None):
+        config = self.file()
+        change(config, {s['Name']: s for s in config['Sensors']})
+        text = json.dumps(config, indent=1).replace('{\n', '{ // a comment with "one quote\n', 3).replace('],\n', '], /* and\n another */\n', 2)
+        self.put('/android.json', text)
+
+    NUMBERS = ('ZONES', 'SPOTS', 'LIMITS', 'STEP', 'COOLER', 'AT_ONCE', 'CASE_OFF', 'BATTERY_OFF', 'CHARGE_SPOTS', 'CHARGE_FROM', 'TARGET', 'BASE',
+               'PER_DEGREE', 'SUM', 'SUM_MOST', 'CHARGE_SLOW', 'CHARGE_OFF', 'SLOW_COOLER')
+
+    def test_android_has_the_same_numbers_for_the_pixel_8(self):
+        self.android()
+        out = self.m.numbers()
+        self.assertEqual(out, {n: getattr(self.m, n) for n in self.NUMBERS})
+        self.assertEqual(self.out.getvalue(), 'with the heat limits of Android on this phone\n')
+
+    def test_same_behaviour_with_the_file(self):
+        """Every write of a warm half hour, second by second."""
+        def half_hour():
+            self.phone('google,shiba')
+            self.gpu()
+            seen, files = [], [glob.glob(self.root + p)[0] for p in ('/sys/class/devfreq/*/max_freq', '/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq',
+                                                                 '/sys/devices/system/cpu/cpu8/cpufreq/scaling_max_freq')]
+
+            def look(i):
+                for z, n in enumerate(self.ZONES):
+                    self.heat(31 + 23 * (1 - abs(i - 90) / 90) - z / 3, n)
+                seen.append([self.read(f[len(self.root):]) for f in files] + [self.read(self.LIMIT)])
+            self.charge(1800, **{f't{i * 10}': (lambda i=i: look(i)) for i in range(180)})
+            return seen
+        before = half_hour()
+        self.android()
+        self.assertEqual(half_hour(), before)
+        self.assertGreater(len({tuple(x) for x in before}), 20)
+        self.assertIn('with the heat limits of Android', self.out.getvalue())
+
+    def test_strings_and_comments(self):
+        self.android(lambda c, s: (s['VIRTUAL-SKIN-CPU-MID'].update(HotThreshold=['NAN', 'nan', '40.5'] + ['NaN'] * 4),
+                                   s['battery'].update(Path='file://a/*b*/', Note='a \\" // b')))
+        self.assertEqual(self.m.numbers()['LIMITS'][1], (40.5, (6, 9, 12, 0)))
+        self.assertIn('(not as built in: LIMITS)', self.out.getvalue())
+
+    def test_old_names_and_a_switch_for_the_pad(self):
+        def change(config, s):
+            s['VIRTUAL-SKIN-SOC']['Name'] = 'VIRTUAL-SKIN-CPU-GPU'
+            s['VIRTUAL-SKIN-CHARGE-WIRED'].update(Combination=['VIRTUAL-SKIN-CHARGE', 'PAD'], Coefficient=[1.0, -1000000])
+            config['Sensors'].append(dict(Name='VIRTUAL-SKIN', isDisabled=True))
+        self.android(change)
+        self.assertEqual(self.m.numbers(), {n: getattr(self.m, n) for n in self.NUMBERS})
+
+    def wrong_files(self):
+        def skin(**values):
+            return lambda c, s: s['VIRTUAL-SKIN'].update(values)
+
+        def sub(**values):
+            return lambda c, s: s['VIRTUAL-SKIN-SUB-3'].update(values)
+
+        def all_limits(add, names=(*self.m.STEPWISE, 'VIRTUAL-SKIN-SOC')):
+            def change(c, s):
+                for n in names:
+                    s[n]['HotThreshold'] = [x if x == 'NaN' else x + add for x in s[n]['HotThreshold']]
+            return change
+
+        def wired(where, **values):
+            return lambda c, s: (s['VIRTUAL-SKIN-CHARGE-WIRED'][where] if where else s['VIRTUAL-SKIN-CHARGE-WIRED']).update(values)
+        nan = 'NaN'
+        for change in (
+                lambda c, s: c.pop('Sensors'), lambda c, s: c.update(Sensors=[]), lambda c, s: c.update(Include=['more.json']),
+                lambda c, s: c['Sensors'].append(dict(s['VIRTUAL-SKIN-GPU'])), lambda c, s: s['cam_therm'].update(Name='x'),
+                *(lambda c, s, n=n: c['Sensors'].remove(s[n]) for n in ('VIRTUAL-SKIN', 'VIRTUAL-SKIN-SUB-8', 'VIRTUAL-SKIN-CPU-LIGHT-ODPM', 'VIRTUAL-SKIN-CPU-HIGH',
+                                                                       'VIRTUAL-SKIN-GPU', 'VIRTUAL-SKIN-SOC', 'VIRTUAL-SKIN-CHARGE', 'battery')),
+                skin(HotThreshold=[nan] * 7), skin(HotThreshold=[nan] * 6 + [75]), skin(HotThreshold=[nan] * 6 + [35]), skin(HotThreshold=[55.0]),
+                skin(HotThreshold=None), skin(Formula='MINIMUM'), skin(Combination=[], Coefficient=[]), skin(Coefficient=[.5] * 9),
+                sub(Coefficient=[.1] * 9 + [.1]), sub(Coefficient=[0] * 9), sub(Coefficient=[.3] * 9), sub(Coefficient=[1.5, -.6] + [0] * 7),
+                sub(Coefficient=['x'] * 9), sub(Coefficient=[nan] * 9), sub(Offset=20000), sub(Formula='USE_ML_MODEL'), sub(Multiplier=1),
+                lambda c, s: [s[f'VIRTUAL-SKIN-SUB-{i}'].update(Offset=-9000) for i in range(9)],
+                all_limits(9), all_limits(-10), all_limits(1000), all_limits(5.5, self.m.STEPWISE[:3]),
+                lambda c, s: (all_limits(-6)(c, s), s['VIRTUAL-SKIN'].update(HotThreshold=[nan] * 6 + [49])), lambda c, s: s['battery'].update(HotThreshold=[nan] * 6 + [80]),
+                lambda c, s: s['VIRTUAL-SKIN-SOC']['BindedCdevInfo'].pop(), lambda c, s: s['VIRTUAL-SKIN-SOC']['BindedCdevInfo'][0].update(LimitInfo=[0] * 7),
+                lambda c, s: s['VIRTUAL-SKIN-CPU-LIGHT-ODPM']['BindedCdevInfo'][2].update(CdevCeiling=[0] * 7),
+                lambda c, s: s['VIRTUAL-SKIN-CPU-MID'].update(Combination=['battery']), lambda c, s: s['VIRTUAL-SKIN-GPU'].pop('HotHysteresis'),
+                lambda c, s: s['VIRTUAL-SKIN-GPU'].update(HotHysteresis=[nan] * 7), lambda c, s: s['VIRTUAL-SKIN-GPU'].update(HotHysteresis=[20] * 7),
+                wired('', BindedCdevInfo=[]), wired('', HotThreshold=[nan, 34, 38, 41, 45, 65, 70]), wired('', HotThreshold=[nan, 44, 38, 41, 45, 47, 55]),
+                wired('', Combination=['battery']), wired('PIDInfo', S_Power=[nan] * 7), wired('PIDInfo', S_Power=[nan, nan, 99999] + [nan] * 4),
+                wired('PIDInfo', I_Max=[nan] * 7), wired('PIDInfo', I_Max=[2000] * 7), wired('PIDInfo', K_I=[nan, nan, 0] + [nan] * 4), lambda c, s: s['VIRTUAL-SKIN-CHARGE-WIRED'].pop('PIDInfo')):
+            self.android(change)
+            yield
+        for text in '', '{', '[]', 'null', '"x"', '{"Sensors": {}}', '{"Sensors": [1]}', '[' * 100000, '\0' * 5000, self.read('/android.json')[:3000]:
+            self.put('/android.json', text)
+            yield
+        with open(self.root + '/android.json', 'wb') as f:
+            f.write(b'\xff\xfe{}')
+        yield
+        os.unlink(self.root + '/android.json')
+        yield
+
+    def test_wrong_files_on_a_pixel_8(self):
+        for i, _ in enumerate(self.wrong_files()):
+            with self.subTest(i):
+                self.out.truncate(0)
+                self.assertEqual(self.m.numbers(), {})
+                self.assertRegex(self.out.getvalue(), r"Android's heat limits cannot be used \(.*\), so with the built-in ones\n$")
+        self.assertGreater(i, 50)
+
+    def test_wrong_files_on_another_phone(self):
+        """Never warmer than with the numbers of the Pixel 8, and no fast charging."""
+        self.phone('google,husky')
+        normal = load('thermal')
+        for i, _ in enumerate(self.wrong_files()):
+            with self.subTest(i):
+                out = self.m.numbers()
+                self.assertEqual(sorted(out), ['CHARGE_SLOWLY', 'CHARGE_SPOTS', 'SPOTS'])
+                for t in (30,) * 9, (36.6, 37.4, 40.5, 45.7, 37.4, 37.2, None, 36.6, 37.7):
+                    for name in 'SPOTS', 'CHARGE_SPOTS':
+                        self.assertAlmostEqual(self.m.case_temperature(t, out[name]), normal.case_temperature(t, getattr(normal, name)) + 3)
+        self.assertEqual(self.charge(300, 5, 250), [500000] * 3)
+        seen = []
+        self.phone('google,husky')
+        self.heat(37.5)         # a case of 37.0, which is fine on a Pixel 8
+        self.go(200, t190=lambda: seen.append(self.big()))
+        self.phone('google,shiba')
+        self.go(200, t190=lambda: seen.append(self.big()))
+        self.assertEqual(seen, [1200, 2000])
+
+    def test_phone_that_does_not_say_its_name(self):
+        os.unlink(self.root + '/compatible')
+        self.assertTrue(self.m.numbers()['CHARGE_SLOWLY'])
+
+    def test_another_phone_with_its_file(self):
+        """Other sensors and sums, and another charger whose steps are not known."""
+        self.phone('google,akita')
+
+        def change(config, s):
+            names = ['soc_therm', 'modem_therm', 'usb_conn_therm']
+            config['Sensors'] += [dict(Name=n) for n in names[1:]]
+            for n in 'VIRTUAL-SKIN', 'VIRTUAL-SKIN-CHARGE':
+                s[n].update(Combination=[n + '-SUB-0'], Coefficient=[1])
+                s[n + '-SUB-0'].update(Combination=names, Coefficient=[.5, .25, .25], Offset=0)
+            s['VIRTUAL-SKIN-CHARGE-WIRED']['BindedCdevInfo'][0]['CdevRequest'] = 'fcc'
+        self.android(change)
+        out = self.m.numbers()
+        self.assertEqual((out['ZONES'], out['SPOTS'], out['CHARGE_SLOWLY']), (('soc-board', 'battery', 'modem', 'usb-conn'), (((.5, 0, .25, .25), 0),), True))
+        self.assertNotIn('not as built in', self.out.getvalue())
+        for i, n in enumerate(('modem-thermal', 'usb-conn-thermal')):
+            self.put(f'/sys/class/thermal/thermal_zone2{i}/type', n)
+            self.put(f'/sys/class/thermal/thermal_zone2{i}/temp', 48000)
+        self.heat(30, 'battery')
+        self.heat(40, 'soc-board')      # a case of 44
+        seen = []
+        self.assertEqual(self.charge(300, 5, 290, t200=lambda: seen.append(self.big())), [500000] * 3)
+        self.assertEqual(seen, [700])
+        self.assertNotIn('battery', self.out.getvalue())        # nothing is missing but the graphics
 
 
 class PanelGlow(Test):
@@ -611,6 +811,14 @@ class PanelGlow(Test):
         self.put('/sys/class/backlight/19440000.dsi.0/bl_power', 4)
         self.assertEqual(self.go(20, '--always'), 'running')
         self.assertEqual(self.read('/sys/devices/usf/panel_glow'), '1')
+
+    def test_name_of_the_phone(self):
+        name = load('panel-glow').code_name
+        self.assertEqual(name(self.root + '/compatible'), 'shiba')
+        for text in 'google,shiba\0google,gs301-shiba\0google,gs301\0', 'google,husky\0google,gs301\0', 'google,gs301-akita\0google,akita\0':
+            self.put('/compatible', text)
+            self.assertIn(name(self.root + '/compatible'), text.split('\0')[0] + text.split('\0')[1])
+            self.assertIn(name(self.root + '/compatible'), ('shiba', 'husky', 'akita'))
 
     def test_unknown_screen(self):
         self.parts('panel-other')

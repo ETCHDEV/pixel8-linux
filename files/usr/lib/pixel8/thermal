@@ -3,8 +3,9 @@
 
 Android works out the temperature of the case from the sensors on the board and
 the battery, and slows the processor and the graphics down step by step above
-39 °C. This does the same with the same numbers (thermal_info_config.json of the
-Pixel 8). The kernel has its own, higher limits, which stay in force.
+39 °C. This does the same with the same numbers, from the phone's own copy of
+Android's thermal_info_config.json. The kernel has its own, higher limits, which
+stay in force.
 
 It also sets the charge current so that the case stays at about 38 °C, and stops
 charging at 47 °C. Android lets the case get 41 °C warm on a pad, this does not.
@@ -15,9 +16,12 @@ at the case then.
 
 --show prints what this would do and changes nothing, so it can run next to the service.
 """
-import glob, os, signal, subprocess, sys, time
+import glob, json, math, os, re, signal, subprocess, sys, time
 from socket import AF_UNIX, SOCK_DGRAM, socket as Socket
 
+# The numbers below are those of Android for the Pixel 8. They are only used if the file cannot be, see numbers()
+FILE = '/var/lib/pixel8/android/thermal_info_config.json'       # firmware-setup copies it
+COMPATIBLE = '/proc/device-tree/compatible'
 ZONES = ('north', 'camera', 'soc-board', 'charging', 'display', 'battery', 'neutral', 'skin', 'usb-pwr')
 PARTS = ('small cores', 'middle cores', 'big core', 'graphics', 'charge limit')
 # Nine spots of the case: weight of each zone above, and an offset in °C. The hottest counts.
@@ -50,7 +54,9 @@ CHARGE_SPOTS = (((.28, .14, .17, .13, .02, .19, 0, 0, 0), 1.28),
                 ((.06, .14, .01, .16, .09, .31, .01, .13, .02), 1.75),
                 ((0, .14, .31, .11, .06, .13, .16, 0, 0), 1.50),
                 ((.01, .02, .33, .09, .62, 0, 0, 0, 0), -5.08))
+CHARGE_SLOWLY = False   # with the lowest current at most
 CHARGER = '/sys/class/power_supply/max77759-charger/charge_control_limit_max'
+# These two tables of the Pixel 8 are in Android's device tree and not in the file, so they stay here.
 # Steps of the main charger in µA (google,mdis-out0-limits) and what they count for in mW (google,mdis-thermal-mitigation).
 # One more step is no charging.
 CURRENTS = range(4000000, 499999, -140000)
@@ -70,10 +76,172 @@ SOCKET_INPUT = 100000   # µA through a hot socket, the least the charger can do
 NO_LIMIT = 10000000     # the kernel does not go above what the cable allows
 
 
-def case_temperature(t, all_spots=SPOTS):
+# ---- Android's numbers from the phone ----
+
+# Android's names of the sensors where the kernel has others
+KERNEL_ZONES = {'cam': 'camera', 'soc': 'soc-board', 'charge': 'charging', 'disp': 'display', 'quiet': 'skin'}
+DEVICES = ('thermal-cpufreq-0', 'thermal-cpufreq-1', 'thermal-cpufreq-2', 'thermal-gpufreq-0')     # as in PARTS
+# The sensors with limits for them. These go down to their CdevCeiling step by step
+STEPWISE = ('VIRTUAL-SKIN-CPU-LIGHT-ODPM', 'VIRTUAL-SKIN-CPU-MID', 'VIRTUAL-SKIN-CPU-HIGH', 'VIRTUAL-SKIN-GPU')
+AT_ONCE_TOO = ('VIRTUAL-SKIN-SOC', 'VIRTUAL-SKIN-CPU-GPU')      # and this one to its LimitInfo at once. New and old name
+KERNEL_FIRST, KERNEL_OFF = 43.0, 57.0   # °C: limits of the kernel for the case. Android's have to come before them
+CAREFUL = 3.0           # °C that the case counts as warmer on a phone whose numbers are not known
+
+
+def check(good, what):
+    if not good:
+        raise ValueError(what)
+
+
+def number(x):
+    """Also from a string, like "NaN" or "4.0"."""
+    check(isinstance(x, (int, float, str)) and not isinstance(x, bool), x)
+    return float(x)
+
+
+def levels(entry, key):
+    """One number for each of Android's levels of heat, 0 to 6. NaN is for one that is not used."""
+    out = [number(x) for x in entry[key]]
+    check(len(out) == 7, key)
+    return out
+
+
+def used(hot, first=1):
+    return [i for i in range(first, 7) if not math.isnan(hot[i])]
+
+
+def target(sensor):
+    """The level whose temperature Android's control aims at, the first one with a power."""
+    return used(levels(sensor['PIDInfo'], 'S_Power'), 0)[0]
+
+
+def zone(name):
+    name = name.removesuffix('_therm')
+    return KERNEL_ZONES.get(name, name.replace('_', '-'))
+
+
+def spots(sensors, name):
+    """A weight for each zone and an offset in °C, for all sums of which this sensor is the highest."""
+    top, out = sensors[name], []
+    check(top['Formula'] == 'MAXIMUM' and [number(x) for x in top['Coefficient']] == [1] * len(top['Combination']), name)
+    for part in top['Combination']:
+        s = sensors[part]
+        ws, off = [number(x) for x in s['Coefficient']], number(s.get('Offset', 0)) / 1000
+        zones = [zone(n) for n in s['Combination'] if 'Combination' not in sensors[n]]
+        check(s['Formula'] == 'WEIGHTED_AVG' and number(s['Multiplier']) == .001 and len(zones) == len(set(zones)) == len(ws) and
+              all(0 <= w <= 1 for w in ws) and .6 <= sum(ws) <= 1.2, part)
+        out.append((dict(zip(zones, ws)), off))
+    # With 40 °C everywhere the case has to be about that
+    check(abs(max(40 * sum(ws.values()) + off for ws, off in out) - 40) <= 4, name)
+    return out
+
+
+def heat(sensors):
+    """The numbers for the processor, the graphics and turning off."""
+    at, pace, cooler, at_once = {}, [0] * 4, [], []
+    last = next(n for n in AT_ONCE_TOO if n in sensors)
+    for name in (*STEPWISE, last):
+        s = sensors[name]
+        check(s['Combination'] == ['VIRTUAL-SKIN'] and number(s['Coefficient'][0]) == 1 and not s.get('Offset'), name)
+        hot, cool = levels(s, 'HotThreshold'), levels(s, 'HotHysteresis')
+        for b in s['BindedCdevInfo']:
+            if b['CdevRequest'] not in DEVICES:
+                continue
+            part = DEVICES.index(b['CdevRequest'])
+            most = levels(b, 'LimitInfo' if name == last else 'CdevCeiling')
+            pace[part] = max(pace[part], int(number(b.get('MaxThrottleStep', 0))))
+            for i in used(hot, 1 if name == last else target(s)):
+                if most[i] > 0:
+                    steps = at.setdefault(hot[i], [0] * 4)
+                    steps[part] = max(steps[part], int(most[i]))
+                    cooler.append(cool[i])
+                    if name == last:
+                        at_once.append(hot[i])
+    limits, now = [], (0,) * 4
+    for temp in sorted(at):
+        more = tuple(map(max, now, at[temp]))
+        if more != now:
+            limits.append((temp, more))
+        now = more
+    at_once, off = min(at_once), levels(sensors['VIRTUAL-SKIN'], 'HotThreshold')[6]
+    battery = levels(sensors['battery'], 'HotThreshold')[6] if 'HotThreshold' in sensors['battery'] else BATTERY_OFF
+    check(30 <= limits[0][0] <= KERNEL_FIRST and all(limits[0][1][:3]), 'first limit')
+    check(all(pace) and all(at[at_once]), 'steps')
+    check(limits[0][0] < at_once < off and limits[-1][0] <= off and 50 <= off <= KERNEL_OFF and 50 <= battery <= 60, 'last limits')
+    check(all(0 <= x <= 5 for x in cooler) and any(cooler), 'HotHysteresis')
+    # Android speeds up again 1.4 °C below one of the limits. Here the widest counts for all
+    return dict(LIMITS=tuple(limits), STEP=tuple(pace), COOLER=max(cooler), AT_ONCE=at_once, CASE_OFF=off, BATTERY_OFF=battery)
+
+
+def charging(sensors):
+    """The numbers for charging with a cable."""
+    s = sensors.get('VIRTUAL-SKIN-CHARGE-WIRED')
+    # What else is in there only turns it off on a pad
+    check(not s or s['Combination'][0] == 'VIRTUAL-SKIN-CHARGE' and not s.get('Offset'), 'VIRTUAL-SKIN-CHARGE-WIRED')
+    s = s or sensors['VIRTUAL-SKIN-CHARGE']
+    b, = s['BindedCdevInfo']
+    hot, cool, soft, hard = levels(s, 'HotThreshold'), levels(s, 'HotHysteresis'), levels(b, 'CdevCeiling'), levels(b, 'LimitInfo')
+    slow, off = (next(i for i in used(hot) if x[i] == max(soft)) for x in (soft, hard))
+    aim, first = target(s), used(hot)[0]
+    check(30 <= hot[first] < hot[aim] < hot[slow] < hot[off] <= 50, 'limits for charging')
+    check(0 < cool[slow] <= 10, 'HotHysteresis for charging')
+    out = dict(CHARGE_FROM=hot[first], TARGET=hot[aim], CHARGE_SLOW=hot[slow], CHARGE_OFF=hot[off], SLOW_COOLER=cool[slow])
+    if b['CdevRequest'] != 'chg_mdis' or max(soft) != len(CURRENTS):
+        return dict(out, CHARGE_SLOWLY=True)        # other steps than in the tables above
+    base, per_degree, each, most = (levels(s['PIDInfo'], k)[aim] for k in ('S_Power', 'K_Po', 'K_I', 'I_Max'))
+    check(base > 0 and per_degree > 0 and each > 0 and most > 0, 'PIDInfo')
+    # At CHARGE_SLOW it has to be less than the full current in any case, and the lowest one after a while
+    hottest = base - per_degree * (hot[slow] - hot[aim])
+    check(hottest + most < BUDGETS[0] and hottest - most < BUDGETS[-2], 'PIDInfo')
+    return dict(out, BASE=base, PER_DEGREE=per_degree, SUM=each, SUM_MOST=most)
+
+
+def android():
+    """All numbers from Android's file. Any error if something is not as expected, as half of them would be worse than none."""
+    with open(FILE, encoding='utf-8') as f:
+        text = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', lambda m: m[1] or ' ', f.read(), flags=re.S)
+    config, sensors = json.loads(text), {}
+    check(not config.get('Include'), 'Include')
+    for s in config['Sensors']:
+        if not s.get('isDisabled'):
+            check(s['Name'] not in sensors, s['Name'])
+            sensors[s['Name']] = s
+    case, charge = spots(sensors, 'VIRTUAL-SKIN'), spots(sensors, 'VIRTUAL-SKIN-CHARGE')
+    names = {n for ws, _ in case + charge for n, w in ws.items() if w} | {'battery'}
+    zones = [n for n in ZONES if n in names] + sorted(names - set(ZONES))
+    both = (tuple((tuple(ws.get(n, 0) for n in zones), off) for ws, off in some) for some in (case, charge))
+    return dict(heat(sensors), **charging(sensors), ZONES=tuple(zones), **dict(zip(('SPOTS', 'CHARGE_SPOTS'), both)))
+
+
+def numbers():
+    """What to take instead of the numbers above."""
+    try:
+        with open(COMPATIBLE, 'rb') as f:
+            pixel8 = b'google,shiba' in f.read().split(b'\0')
+    except OSError:
+        pixel8 = False
+    try:
+        out = android()
+        other = [n for n, x in out.items() if pixel8 and x != globals()[n]]
+        print('with the heat limits of Android on this phone', *['(not as built in: ' + ' '.join(other) + ')'] if other else [],
+              *['(charging with at most 0.5 A)'] if 'CHARGE_SLOWLY' in out else [], flush=True)
+        return out
+    except Exception as e:      # whatever is wrong with the file, the phone has to be looked after
+        why = f"Android's heat limits cannot be used ({type(e).__name__} {e}), so"
+    if pixel8:
+        print(why, 'with the built-in ones', flush=True)
+        return {}
+    print(why, f'with those of the Pixel 8 {CAREFUL:.0f} °C earlier, and charging with at most 0.5 A', flush=True)
+    warmer = {name: tuple((ws, off + CAREFUL) for ws, off in globals()[name]) for name in ('SPOTS', 'CHARGE_SPOTS')}
+    return dict(warmer, CHARGE_SLOWLY=True)
+
+
+# ---- what to do ----
+
+def case_temperature(t, all_spots=None):
     """From the zones, None for one that is missing: the others count more then. None with less than half of them."""
     spots = []
-    for ws, off in all_spots:
+    for ws, off in all_spots or SPOTS:
         have = sum(w for w, x in zip(ws, t) if x is not None)
         if have * 2 >= sum(ws):
             spots.append(sum(w * x for w, x in zip(ws, t) if x is not None) * sum(ws) / have + off)
@@ -131,7 +299,7 @@ def socket_hot(was, t):
     """Whether the USB socket is too hot, like with a dirty or wet plug. A zone to compare with that is missing counts as cool.
 
     was is None at the start: then it may have been too hot before, so the lower limit counts."""
-    socket, neutral, skin = (t[ZONES.index(n)] for n in ('usb-pwr', 'neutral', 'skin'))
+    socket, neutral, skin = (dict(zip(ZONES, t)).get(n) for n in ('usb-pwr', 'neutral', 'skin'))
     if socket is None:
         return was
     if was:
@@ -298,6 +466,7 @@ def alive():
 def main():
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     show = Speed.only_show = '--show' in sys.argv
+    globals().update(numbers())
     zones, speeds, charger = Zones(), find_speeds(), find_charger()
     start = looked = time.monotonic()
     too_hot, told, socket, extra, kernel = 0, [], None, None, False
@@ -333,7 +502,7 @@ def main():
                 step, extra = next_charge(last - 1 if charger.taken is None else charger.taken, warm,
                                           extra, charger.steps.count(charger.steps[0]) - 1)
                 # Not more than the lowest current while a sensor is missing
-                charger.take(last if socket else max(step, last - 1) if None in t else step)
+                charger.take(last if socket else max(step, last - 1) if CHARGE_SLOWLY or None in t else step)
             if show:
                 print('case', temp, 'battery', battery, 'steps', *(s.taken if s else '-' for s in speeds + [charger]),
                       'charging case', warm, flush=True)

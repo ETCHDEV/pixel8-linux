@@ -14,7 +14,7 @@ Run it on the phone, then restart. It fetches this repository, installs missing 
 |---|---|---|
 | `files` | sound, speakers, microphones, vibration, sensors, Wi-Fi and Bluetooth with the phone's own data | the firmware belongs to Google and the calibration to each phone, so nobody may ship them |
 | | speakers as loud as in Android, with protection | the level depends on the calibration of each phone |
-| | charging and speed by the temperature of the case | the numbers are Android's for this phone |
+| | charging and speed by the temperature of the case | the numbers are Android's, and differ between phones |
 | | sleep by itself, and the screen on for a call | the modem wakes the phone often, and GNOME's power service gets stuck after that |
 | | automatic brightness that leaves out the light of the screen | the sensor sits below the screen |
 | | no accidents: all partitions but the one of Linux can only be read and are hidden in file managers | the bootloader, the calibration and the modem's identity are on the same storage |
@@ -38,12 +38,13 @@ sudo /opt/pixel8/bin/pixel8-setup undo      # out again, and the files from befo
 ## What it does to the system
 - What is built goes to `/opt/pixel8`. No program of the distribution is replaced, so updates do not break it, and nothing here breaks updates. After an update of PipeWire run `camera` again, and after one of Mesa `graphics`
 - The other files go below `/usr`, the lists are in `/var/lib/pixel8/setup`
-- `undo` leaves the firmware and the calibration, which the kernel needs, the settings that the modem saved in `/var/lib/exynos-modem`, and the packages
+- The limits for heat and the level of the speakers come from Android's files on the phone, which are copied once to `/var/lib/pixel8/android`. If Android was updated, remove `/var/lib/pixel8/android-done` and restart to copy them again. Without them, or if they make no sense, a Pixel 8 uses the same numbers built in. `journalctl -b -u pixel8-thermal` says which ones are in use
+- `undo` leaves the firmware, the calibration and Android's numbers, the settings that the modem saved in `/var/lib/exynos-modem`, and the packages
 - Android's partitions are only read, and a rule keeps others from writing there by accident. Root can still lift it with `blockdev --setrw`. The modem's identity stays in memory and is never shown
 - The sleep by itself comes from systemd, 10 minutes after the screen went dark. So the setting of GNOME and Phosh for it is off, and has to stay off. For another time put `IdleActionSec=` into a file in `/etc/systemd/logind.conf.d`
 
 ## What you need
-- A Pixel 8 with the kernel above and with Android still on one of its slots, for the firmware. The Pixel 8 Pro and 8a stop with a message: their speakers and their heat need other numbers, which nobody has tried
+- A Pixel 8 with the kernel above and with Android still on one of its slots, for the firmware. The Pixel 8 Pro and 8a stop with a message, as nobody has tried this on them. The numbers for heat would come from their own Android, but the speakers would stay quiet, because a wrong level can destroy them
 - systemd. With `dnf` or `apt` the packages come by themselves, on others the script says what is needed
 - Mesa 26.3 or newer for the graphics. Fedora 45 has it, for Ubuntu 26.10 see `graphics` above
 - SELinux that reports and does not block (`enforcing=0`). Nobody has tried it with SELinux that blocks, as Fedora has it. The script says so if it finds that. Ubuntu does not use it
@@ -78,7 +79,7 @@ sudo /opt/pixel8/bin/carrier-settings-tool build-db CarrierSettings /usr/share/p
 
 ## Where things come from
 - [Trijal08](https://github.com/Trijal08): the kernel for the Tensor phones, [exynos-modem](https://github.com/Trijal08/exynos-modem), the [ModemManager](https://github.com/Trijal08/ModemManager) with this modem, [libcamera](https://github.com/Trijal08/libcamera). The setup builds the first two from [ETCHDEV/exynos-modem](https://github.com/ETCHDEV/exynos-modem) and [ETCHDEV/ModemManager](https://github.com/ETCHDEV/ModemManager), which add some fixes, and libcamera with [`camera/pixel8.patch`](camera/pixel8.patch). The rules for the modem and the settings of the carriers come from [pmaports](https://github.com/Trijal08/pmaports)
-- The numbers for heat, charging, speakers and light are those of Android for the Pixel 8
+- The numbers for heat, speakers and light are read from Android on the phone. Those built in for heat and speakers, and the steps of the charge current, are Android's for the Pixel 8
 
 Made with AI assistance (Claude Opus 5.6) and tested on a Pixel 8.
 

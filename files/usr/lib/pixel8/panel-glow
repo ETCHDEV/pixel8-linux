@@ -9,9 +9,20 @@ sensor settings of the phone, and the display chip does the looking.
 """
 import glob, math, os, select, signal, sys, time
 
+
+def code_name(path='/proc/device-tree/compatible'):
+    """The name of this phone in the names of its files: shiba, husky or akita."""
+    try:
+        with open(path) as f:
+            return next(x[7:] for x in f.read().split('\0') if x.startswith('google,') and x[7:].isalnum())
+    except (OSError, ValueError, StopIteration):
+        return 'shiba'
+
+
+CODE = code_name()
 # The second one is for a system that cannot be written, see firmware-setup
-SETTINGS = next((d for d in ('/lib/firmware/google/usf/shiba/', '/var/lib/pixel8/firmware/google/usf/shiba/') if os.path.isdir(d)),
-                '/lib/firmware/google/usf/shiba/')
+SETTINGS = next((d for d in (f'/lib/firmware/google/usf/{CODE}/', f'/var/lib/pixel8/firmware/google/usf/{CODE}/') if os.path.isdir(d)),
+                f'/lib/firmware/google/usf/{CODE}/')
 # There are two screens for this phone, and each lets another part of its light through
 SECTIONS = {'panel-google-shoreline': '+/dev/tmd3719/0/als', 'panel-google-bigsurf': '+/dev/tmd3719/0/panel-b/als'}
 TOP = {'panel-google-shoreline': 3514}     # the highest level of the panel itself
@@ -128,7 +139,7 @@ def find():
     histogram = sorted(glob.glob('/sys/kernel/debug/dri/*/crtc-*/histogram'))
     if not histogram:
         return 'the histogram of the display driver in debugfs'
-    name = SETTINGS + os.environ.get('PIXEL8_ALS', 'shiba_dvt') + '.reg'
+    name = SETTINGS + os.environ.get('PIXEL8_ALS', CODE + '_dvt') + '.reg'
     try:
         with open(name) as f:
             formula = Formula(settings(f, SECTIONS[drivers[panel]]))
