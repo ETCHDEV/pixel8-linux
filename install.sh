@@ -134,7 +134,7 @@ put() {
 	touch "$list"
 	(cd "$1" && find . -type f ! -name .DS_Store | sed 's/^\.//' | sort) > "$STATE/new"
 	while read -r f; do
-		if [ -e "$R$f" ] && [ ! -e "$STATE/before$f" ] && ! cat "$STATE"/*.files | grep -qxF "$f"; then
+		if [ -e "$R$f" ] && [ ! -e "$STATE/before$f" ] && ! grep -qxF "$f" "$STATE"/*.files; then
 			mkdir -p "$STATE/before${f%/*}"
 			cp -a "$R$f" "$STATE/before$f.part"
 			mv "$STATE/before$f.part" "$STATE/before$f"

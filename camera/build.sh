@@ -18,7 +18,7 @@ library=$(ldconfig -p 2>/dev/null | sed -n 's/.* => //p' | grep '/libcamera\.so\
 release=${library##*/libcamera.so.}
 
 # has WORD: whether the word is in this library or the one that belongs to it
-has() { [ -n "$library" ] && cat "$library" "${library%/*}/libcamera-base.so.$release" 2>/dev/null | grep -qa "$1"; }
+has() { [ -n "$library" ] && grep -qa "$1" "$library" "${library%/*}/libcamera-base.so.$release" 2>/dev/null; }
 
 # The linker reads the folder that our file goes to
 linker() { grep -qs '^include.*ld\.so\.conf\.d/\*\.conf' "$R/etc/ld.so.conf"; }
