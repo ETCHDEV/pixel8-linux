@@ -1,4 +1,0 @@
-# systemd-logind does this, see 50-pixel8.conf in logind.conf.d
-[org.gnome.settings-daemon.plugins.power]
-sleep-inactive-ac-type='nothing'
-sleep-inactive-battery-type='nothing'

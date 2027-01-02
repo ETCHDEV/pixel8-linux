@@ -15,7 +15,7 @@ Run it on the phone, then restart. It fetches this repository, installs missing 
 | `files` | sound, speakers, microphones, vibration, sensors, Wi-Fi and Bluetooth with the phone's own data | the firmware belongs to Google and the calibration to each phone, so nobody may ship them |
 | | speakers as loud as in Android, with protection | the level depends on the calibration of each phone |
 | | charging and speed by the temperature of the case | the numbers are Android's, and differ between phones |
-| | sleep by itself, and the screen on for a call | the modem wakes the phone often, and GNOME's power service gets stuck after that |
+| | a sleep that lasts and still lets calls, texts and alarms through | the modem wakes the phone often for reasons of its own, and the sleep would end each time |
 | | automatic brightness that leaves out the light of the screen | the sensor sits below the screen |
 | | no accidents: all partitions but the one of Linux can only be read and are hidden in file managers | the bootloader, the calibration and the modem's identity are on the same storage |
 | `graphics` | the graphics chip on Ubuntu 26.10 | it needs Mesa 26.3. This takes the finished package of Ubuntu 27.04, and nothing else from there |
@@ -41,7 +41,8 @@ sudo /opt/pixel8/bin/pixel8-setup undo      # out again, and the files from befo
 - The limits for heat and the level of the speakers come from Android's files on the phone, which are copied once to `/var/lib/pixel8/android`. If Android was updated, remove `/var/lib/pixel8/android-done` and restart to copy them again. Without them, or if they make no sense, a Pixel 8 uses the same numbers built in. `journalctl -b -u pixel8-thermal` says which ones are in use
 - `undo` leaves the firmware, the calibration and Android's numbers, the settings that the modem saved in `/var/lib/exynos-modem`, and the packages
 - Android's partitions are only read, and a rule keeps others from writing there by accident. Root can still lift it with `blockdev --setrw`. The modem's identity stays in memory and is never shown
-- The sleep by itself comes from systemd, 10 minutes after the screen went dark. So the setting of GNOME and Phosh for it is off, and has to stay off. For another time put `IdleActionSec=` into a file in `/etc/systemd/logind.conf.d`
+- Nothing depends on the desktop. When the phone goes to sleep by itself is a setting of the desktop. For desktops that only tell systemd that nobody uses the phone, it sleeps 10 minutes later, and `IdleActionSec=` in a file in `/etc/systemd/logind.conf.d` changes that
+- With GNOME and Phosh it is better to leave the sleep to systemd: their power service can keep the screen dark for a call after a wake-up. This is done with `gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type nothing`, and the same with `-ac-type`
 
 ## What you need
 - A Pixel 8 with the kernel above and with Android still on one of its slots, for the firmware. The Pixel 8 Pro and 8a stop with a message, as nobody has tried this on them. The numbers for heat would come from their own Android, but the speakers would stay quiet, because a wrong level can destroy them

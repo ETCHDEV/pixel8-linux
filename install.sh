@@ -172,6 +172,7 @@ forget() {
 reload() {
 	systemctl daemon-reload
 	udevadm control --reload
+	# An older version had a file there
 	! have glib-compile-schemas || [ ! -d /usr/share/glib-2.0/schemas ] || glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null || true
 }
 
@@ -328,7 +329,7 @@ check() {
 	ask 'other partitions are protected' '[ "$(blockdev --getro /dev/disk/by-partlabel/persist)" = 1 ] && [ "$(blockdev --getro /dev/disk/by-partlabel/linux)" = 0 ]'
 	ask 'heat and charging' 'systemctl is-active pixel8-thermal'
 	ask 'light sensor' 'systemctl is-active pixel8-panel-glow'
-	ask 'sleep by itself' 'busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager IdleAction | grep suspend'
+	ask 'sleep that lets calls through' 'systemctl show -p ExecStart systemd-suspend.service | grep pixel8/suspend'
 	ask 'programs of the modem' '[ -x /opt/pixel8/sbin/ModemManager ] && systemctl is-active exynos-modem sit-proxy'
 	ask 'modem' 'systemctl is-active ModemManager && mmcli -L | grep Modem/'
 	ask 'calls over LTE' 'ls /lib/firmware/samsung/s5300/carrierconfig/ims.db /var/lib/pixel8/firmware/samsung/s5300/carrierconfig/ims.db 2>/dev/null | grep .'
