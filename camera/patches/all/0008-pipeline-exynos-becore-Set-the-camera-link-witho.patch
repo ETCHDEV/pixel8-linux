@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arjun Talekar <ETCHDEV@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 16:12:09 +0530
+Subject: [PATCH] pipeline: exynos-becore: Set the camera link without asking
+ the copy
+
+Which camera is linked to the receiver was taken from the flags of the media
+links. They are a copy from when the process opened the device. PipeWire stays
+open all the time, so once another program had used another camera, it left the
+link of that camera on and the kernel refused every other one with -EBUSY. An
+app that uses PipeWire then got no picture at all, or the picture of the wrong
+camera if the copy said that its link was already on.
+
+Turn the other links off and ours on each time. The kernel takes that for no
+change if it already is so.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ src/libcamera/pipeline/exynos-becore/exynos-becore.cpp | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp b/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
+index edf8dd9d..358d8f31 100644
+--- a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
++++ b/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
+@@ -739,6 +739,11 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
+  * A single-camera graph has nothing to choose and its link is immutable, which
+  * the kernel reports by refusing any flag change; both loops skip those, so
+  * this is a no-op there rather than an error.
++ *
++ * Whether a link is enabled is not asked here. The flags are what this process
++ * knows, from when it opened the device and from what it changed itself, and
++ * another one may have used another camera since. The kernel takes a link that
++ * already is as it should be for no change at all.
+  */
+ int ExynosBECoreCameraData::selectCamera()
+ {
+@@ -748,8 +753,7 @@ int ExynosBECoreCameraData::selectCamera()
+ 
+ 		for (MediaLink *link : pad->links()) {
+ 			if (link == sinkLink_ ||
+-			    link->flags() & MEDIA_LNK_FL_IMMUTABLE ||
+-			    !(link->flags() & MEDIA_LNK_FL_ENABLED))
++			    link->flags() & MEDIA_LNK_FL_IMMUTABLE)
+ 				continue;
+ 
+ 			int ret = link->setEnabled(false);
+@@ -758,7 +762,7 @@ int ExynosBECoreCameraData::selectCamera()
+ 		}
+ 	}
+ 
+-	if (sinkLink_->flags() & (MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED))
++	if (sinkLink_->flags() & MEDIA_LNK_FL_IMMUTABLE)
+ 		return 0;
+ 
+ 	return sinkLink_->setEnabled(true);

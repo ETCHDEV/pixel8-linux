@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arjun Talekar <ETCHDEV@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 16:19:43 +0530
+Subject: [PATCH] pipeline: exynos-becore: Set the blanking after the format
+
+The blanking that a format starts with was taken from what the process knew of
+the sensor, which is the format it had set last itself. If another program had
+used another format since, the sensor got the blanking of the wrong one, and
+the image processing algorithms the wrong limits for the exposure: after a
+picture with all pixels in one app, another one could expose for only 12 ms
+instead of 33 ms, so its picture was noisy or dark indoors.
+
+Set the format first, then its blanking, and read the limits after that.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ .../pipeline/exynos-becore/exynos-becore.cpp  | 23 ++++++++++++-------
+ 1 file changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp b/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
+index 358d8f31..b9dc965d 100644
+--- a/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
++++ b/src/libcamera/pipeline/exynos-becore/exynos-becore.cpp
+@@ -1105,21 +1105,28 @@ ExynosBECoreCameraData::modeFor(const Size &size) const
+  * A sensor keeps the blanking of its last stream if the format doesn't change,
+  * and the exposure control's range goes with it. The IPA takes that range to be
+  * that of the default blanking, the only one it is told.
++ *
++ * The default is known only once the format is set: until then it is that of
++ * the format this process had last, and another one may have set the sensor to
++ * another since. Setting the format again is what reads the exposure's range.
+  */
+ int ExynosBECoreCameraData::setSensorFormat(V4L2SubdeviceFormat *format,
+ 					    Transform transform)
+ {
++	int ret = sensor_->setFormat(format, transform);
++	if (ret)
++		return ret;
++
+ 	const ControlInfoMap &infoMap = sensor_->controls();
+ 	const auto vblank = infoMap.find(V4L2_CID_VBLANK);
++	if (vblank == infoMap.end())
++		return 0;
+ 
+-	if (vblank != infoMap.end()) {
+-		ControlList controls(infoMap);
+-
+-		controls.set(V4L2_CID_VBLANK, vblank->second.def().get<int32_t>());
+-		int ret = sensor_->setControls(&controls);
+-		if (ret)
+-			return ret;
+-	}
++	ControlList controls(infoMap);
++	controls.set(V4L2_CID_VBLANK, vblank->second.def().get<int32_t>());
++	ret = sensor_->setControls(&controls);
++	if (ret)
++		return ret;
+ 
+ 	return sensor_->setFormat(format, transform);
+ }
