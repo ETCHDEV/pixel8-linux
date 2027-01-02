@@ -439,6 +439,15 @@ class Thermal(Test):
         self.assertEqual(seen, [3000000, 100000, 100000, 10000000])     # the kernel lowers the last one to what the cable allows
         self.assertEqual(self.charge(300, 5, 290), [640000, 2266770, 500000])
 
+    def test_kernel_that_looks_after_the_socket(self):
+        """Only its own part is left to the kernel, and also if the charger driver comes late."""
+        self.put('/sys/class/thermal/cooling_device0/type', 'cpufreq-cpu0')
+        cools = lambda: self.put('/sys/class/thermal/cooling_device9/type', 'max77759-charger')
+        self.heat(46, 'usb-pwr')
+        self.assertEqual(self.charge(900, 100, 300, 890, t200=cools), [0, 2266770, 2266770, 500000])
+        self.heat(47)
+        self.assertEqual(self.charge(300, 290)[0], 0)
+
     def test_socket_that_was_hot_before_a_restart(self):
         self.heat(43, 'usb-pwr')
         self.assertEqual(self.charge(100, 5, 90, start=0), [0, 0, 0])
